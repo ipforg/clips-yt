@@ -11,6 +11,10 @@ set -Eeuo pipefail
 #
 # Output is written into the SAME DIRECTORY as the input file.
 # Script refuses to overwrite an existing output file.
+#
+# Default output filename:
+#   <input filename>.ndjson
+#   e.g. /path/to/video.json -> /path/to/video.ndjson
 # ============================================================
 
 # ----------------------------
@@ -49,11 +53,17 @@ Description:
 Arguments:
   input.json        Path to input JSON file (must exist)
   output_filename   Optional output filename (written in same directory as input)
-                   Default: long_clips.ndjson
+                   Default: <input filename>.ndjson
 
 Examples:
   extract_long_clips_ndjson.sh input.json
+  # writes ./input.ndjson
+
+  extract_long_clips_ndjson.sh /path/to/input.json
+  # writes /path/to/input.ndjson
+
   extract_long_clips_ndjson.sh /path/to/input.json my_long_clips.ndjson
+  # writes /path/to/my_long_clips.ndjson
 EOF
 }
 
@@ -86,9 +96,14 @@ if [[ $# -lt 1 || $# -gt 2 ]]; then
 fi
 
 INPUT_JSON="$1"
-OUT_BASENAME="${2:-long_clips.ndjson}"
-
 [[ -n "$INPUT_JSON" ]] || { usage; exit 2; }
+
+# Default output basename: "<input filename without extension>.ndjson"
+# Example: foo.json -> foo.ndjson
+DEFAULT_OUT_BASENAME="$(basename -- "$INPUT_JSON")"
+DEFAULT_OUT_BASENAME="${DEFAULT_OUT_BASENAME%.*}.ndjson"
+
+OUT_BASENAME="${2:-$DEFAULT_OUT_BASENAME}"
 [[ -n "$OUT_BASENAME" ]] || { usage; exit 2; }
 
 ok "Input:  $INPUT_JSON"
