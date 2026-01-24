@@ -4,14 +4,32 @@ set -Eeuo pipefail
 # ============================================================
 # slice_clips.sh
 # ============================================================
-# Reads NDJSON clip definitions and slices them from a source
-# video using ffmpeg.
+# Slice clip segments from a source video using ffmpeg.
 #
-# Input format (NDJSON):
+# USAGE:
+#   slice_clips.sh [--dry-run] [--overwrite] <clips.ndjson> <source_video>
+#
+# INPUT (NDJSON):
 #   One JSON object per line, required keys:
-#     clip_id (string), start (HH:MM:SS), end (HH:MM:SS)
+#     clip_id  (string)
+#     start    (HH:MM:SS)
+#     end      (HH:MM:SS)
 #   Optional:
-#     summary (string)
+#     summary  (string)
+#
+# OUTPUT DIRECTORY (AUTO):
+#   A folder is created next to <clips.ndjson>:
+#     <clips_dir>/<clips_basename_without_ext>/
+#
+#   Example:
+#     clips file:   /path/to/2026-01-14 session.ndjson
+#     outputs:      /path/to/2026-01-14 session/...
+#
+# OUTPUT FILE NAMES:
+#   Each clip is named:
+#     "<clip_id> <source_video_basename>.mp4"
+#   Example:
+#     clip_01 2026-01-12 good intro.mp4
 #
 # Dry-run precedence:
 #   1) SLICE_CLIPS_DRY_RUN env var (or loaded from .env)
@@ -23,26 +41,10 @@ set -Eeuo pipefail
 #   2) --overwrite flag
 #   3) default: skip if output exists
 #
-# One-time (non-persistent) examples:
-#   SLICE_CLIPS_DRY_RUN=1 ./slice_clips.sh clips.ndjson source.mp4 out/
-#   SLICE_CLIPS_OVERWRITE=1 ./slice_clips.sh clips.ndjson source.mp4 out/
-#   SLICE_CLIPS_LOG_FILE=./logs/run.log ./slice_clips.sh clips.ndjson source.mp4 out/
-#
-# .env support (optional):
-#   Create ".env" next to this script:
-#     SLICE_CLIPS_DRY_RUN=1
-#     SLICE_CLIPS_OVERWRITE=0
-#     SLICE_CLIPS_LOG_FILE=./logs/slice_clips.log
-#
 # Logging:
-#   ALL script output (stdout + stderr), including ffmpeg output, is written to:
+#   All output (including ffmpeg output) is written to:
 #     - console
 #     - a log file (default: slice_clips.log)
-#
-# Notes:
-# - Handles NDJSON files even if the final line has NO trailing newline.
-# - Enforcing FPS requires video re-encoding (not stream copy).
-# - ffmpeg is run with -nostdin to avoid interactive prompts.
 # ============================================================
 
 # ----------------------------
@@ -61,19 +63,18 @@ load_dotenv_if_present() {
   env_file="$script_dir/.env"
   [[ -f "$env_file" ]] || return 0
 
-  # Minimal parser: KEY=VALUE only, ignores comments/blanks.
   while IFS= read -r line || [[ -n "$line" ]]; do
-    # trim leading/trailing whitespace
+    # trim
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
     [[ -z "$line" ]] && continue
     [[ "${line:0:1}" == "#" ]] && continue
-
     [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+
     local key="${line%%=*}"
     local val="${line#*=}"
 
-    # strip simple surrounding quotes
+    # strip optional quotes
     val="${val%\"}"; val="${val#\"}"
     val="${val%\'}"; val="${val#\'}"
 
@@ -81,7 +82,6 @@ load_dotenv_if_present() {
   done < "$env_file"
 }
 
-# Load .env early so it can affect log destination and modes
 load_dotenv_if_present
 
 # ----------------------------
@@ -115,7 +115,7 @@ trap 'on_err $LINENO' ERR
 usage() {
   cat <<'EOF'
 Usage:
-  slice_clips.sh [--dry-run] [--overwrite] <clips.ndjson> <source_video> <out_dir>
+  slice_clips.sh [--dry-run] [--overwrite] <clips.ndjson> <source_video>
 
 Flags:
   --dry-run
@@ -139,20 +139,25 @@ Environment:
 Optional .env:
   A ".env" file next to this script is loaded automatically.
 
+Output directory:
+  Created next to the NDJSON file, named after the NDJSON (without .ndjson).
+
+Output filenames:
+  "<clip_id> <source_video_basename>.mp4"
+  e.g. "clip_01 2026-01-12 good intro.mp4"
+
 Examples:
-  slice_clips.sh clips.ndjson source.mp4 out/
-  slice_clips.sh --dry-run clips.ndjson source.mp4 out/
-  slice_clips.sh --overwrite clips.ndjson source.mp4 out/
-  SLICE_CLIPS_DRY_RUN=1 SLICE_CLIPS_OVERWRITE=1 slice_clips.sh clips.ndjson source.mp4 out/
+  slice_clips.sh clips.ndjson source.mp4
+  slice_clips.sh --dry-run clips.ndjson source.mp4
+  slice_clips.sh --overwrite clips.ndjson source.mp4
+  SLICE_CLIPS_DRY_RUN=1 SLICE_CLIPS_OVERWRITE=1 slice_clips.sh clips.ndjson source.mp4
 EOF
 }
 
 # ----------------------------
 # Dependencies
 # ----------------------------
-need_cmd() {
-  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
-}
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"; }
 
 # ----------------------------
 # Helpers
@@ -161,7 +166,6 @@ normalize_bool() {
   # Portable lowercasing (macOS bash 3.2 compatible)
   local val
   val="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
-
   case "$val" in
     1|true|yes|on)  echo "true" ;;
     0|false|no|off) echo "false" ;;
@@ -169,24 +173,35 @@ normalize_bool() {
   esac
 }
 
-sanitize_filename() {
-  local s="$1"
-  s="${s// /_}"
-  s="${s//\//-}"
-  s="$(printf '%s' "$s" | tr -cd '[:alnum:]_.-')"
-  [[ -n "$s" ]] || s="clip"
-  printf '%s' "$s"
-}
-
-is_hhmmss() {
-  [[ "$1" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]]
-}
+is_hhmmss() { [[ "$1" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]]; }
 
 join_path() {
   local dir="$1"
   local file="$2"
   dir="${dir%/}"
   printf '%s/%s' "$dir" "$file"
+}
+
+# Sanitise for filenames but KEEP SPACES (so you get: "clip_01 2026-01-12 good intro.mp4")
+sanitize_filename_keep_spaces() {
+  local s="$1"
+  # Replace path separators to avoid nesting/escape issues
+  s="${s//\//-}"
+  # Keep: letters/numbers/space/underscore/dot/dash
+  s="$(printf '%s' "$s" | tr -cd '[:alnum:] _.-')"
+  # Trim leading/trailing spaces
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  [[ -n "$s" ]] || s="clip"
+  printf '%s' "$s"
+}
+
+basename_no_ext() {
+  local p="$1"
+  local b
+  b="$(basename -- "$p")"
+  # Remove final extension (".ndjson", ".mp4", etc.)
+  printf '%s' "${b%.*}"
 }
 
 # ----------------------------
@@ -218,18 +233,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ $# -ne 3 ]]; then
+if [[ $# -ne 2 ]]; then
   usage
   exit 2
 fi
 
 NDJSON_PATH="$1"
 SOURCE_VIDEO="$2"
-OUT_DIR="$3"
 
 ok "Clips NDJSON: $NDJSON_PATH"
 ok "Source video: $SOURCE_VIDEO"
-ok "Output dir : $OUT_DIR"
 
 # ============================================================
 # 2/6 Resolve modes (dry-run + overwrite)
@@ -277,8 +290,21 @@ ok "NDJSON file exists"
 [[ -f "$SOURCE_VIDEO" ]] || die "Source video not found: $SOURCE_VIDEO"
 ok "Source video exists"
 
+# Resolve output directory:
+# - same directory as NDJSON
+# - directory name = NDJSON filename without extension
+NDJSON_DIR="$(
+  CDPATH= cd -- "$(dirname -- "$NDJSON_PATH")" && pwd
+)"
+NDJSON_BASE_NO_EXT="$(basename_no_ext "$NDJSON_PATH")"
+OUT_DIR="$(join_path "$NDJSON_DIR" "$NDJSON_BASE_NO_EXT")"
+
 mkdir -p -- "$OUT_DIR"
 ok "Output directory ready: $OUT_DIR"
+
+# Prepare output filename base (source video base without extension)
+SRC_BASE_NO_EXT="$(basename_no_ext "$SOURCE_VIDEO")"
+SAFE_SRC_BASE="$(sanitize_filename_keep_spaces "$SRC_BASE_NO_EXT")"
 
 log "Validating NDJSON objects (clip_id/start/end per line)..."
 jq -e '
@@ -330,8 +356,11 @@ while IFS= read -r clip_json || [[ -n "$clip_json" ]]; do
   is_hhmmss "$start" || die "Line $line_no: invalid start '$start' (expected HH:MM:SS)"
   is_hhmmss "$end"   || die "Line $line_no: invalid end '$end' (expected HH:MM:SS)"
 
-  safe_id="$(sanitize_filename "$clip_id")"
-  out_file="$(join_path "$OUT_DIR" "${safe_id}.mp4")"
+  safe_clip_id="$(sanitize_filename_keep_spaces "$clip_id")"
+
+  # Output filename: "<clip_id> <source_basename>.mp4"
+  out_name="${safe_clip_id} ${SAFE_SRC_BASE}.mp4"
+  out_file="$(join_path "$OUT_DIR" "$out_name")"
 
   if [[ -e "$out_file" && "$OVERWRITE" != "true" ]]; then
     warn "Clip ${processed}/${total}: output exists, skipping: $out_file"
@@ -341,6 +370,7 @@ while IFS= read -r clip_json || [[ -n "$clip_json" ]]; do
 
   log "Clip ${processed}/${total} → $out_file"
   [[ -n "$summary" ]] && log "  summary: (present)"
+  log "  slice: $start → $end"
 
   # Enforce FPS by re-encoding video. Audio is stream-copied.
   # -nostdin prevents ffmpeg from entering interactive mode.
@@ -387,6 +417,7 @@ ok "Skipped           : $skipped"
 ok "Failed            : $failed"
 ok "Dry-run           : $DRY_RUN"
 ok "Overwrite         : $OVERWRITE"
+ok "Output dir        : $OUT_DIR"
 ok "Log file          : $LOG_FILE"
 
 # If any failed, exit non-zero to make breakage obvious in CI/scripts
