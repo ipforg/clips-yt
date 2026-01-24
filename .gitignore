@@ -1,3 +1,4 @@
 .DS_STORE
 
 chop_video/.env
+chop_video/slice_clips.log
