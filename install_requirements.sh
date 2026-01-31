@@ -16,17 +16,18 @@ set -Eeuo pipefail
 #   - pyenv
 #
 # Python / venv setup (idempotent)
-#   - If venv/.setup_complete exists, the Python/venv setup is skipped.
+#   - If venv/.setup_complete exists, Python/venv setup is skipped.
 #   - Otherwise:
-#       - Ensure a pyenv-managed Python 3 is available (install latest 3.x if needed)
-#       - Ensure virtualenv is installed (via pip from that Python)
+#       - Ensure a pyenv-managed Python 3 is available
+#       - Ensure virtualenv is installed
 #       - Create ./venv
 #       - Install ./requirements.txt into ./venv
 #       - Write marker file venv/.setup_complete
 #
-# Update hint
-#   If everything is already present and venv is set up, the script prints the
-#   command to update packages and exits without changes.
+# IPF config directory setup (always runs)
+#   - Ensure ~/.config/ipf-scripts exists
+#   - Ensure permissions are 700 (owner-only)
+#   - Log whether expected OAuth files exist (no file creation)
 # ============================================================
 
 # ----------------------------
@@ -51,15 +52,12 @@ trap 'on_err $LINENO' ERR
 # ----------------------------
 # Data: required tools / packages
 # ----------------------------
-# Brew packages we want installed.
 REQUIRED_BREW_PACKAGES=(
   jq
   ffmpeg
   pyenv
 )
 
-# Commands we expect to be available after installs.
-# Note: ffprobe is usually bundled with ffmpeg, but we validate it explicitly.
 REQUIRED_COMMANDS=(
   jq
   ffmpeg
@@ -67,17 +65,22 @@ REQUIRED_COMMANDS=(
   pyenv
 )
 
-# Marker file: if present, we do not re-run Python/venv setup.
 VENV_DIR="venv"
 VENV_MARKER="${VENV_DIR}/.setup_complete"
 REQ_FILE="requirements.txt"
+
+# ----------------------------
+# IPF scripts config (YouTube OAuth)
+# ----------------------------
+IPF_CONFIG_DIR="$HOME/.config/ipf-scripts"
+YOUTUBE_CLIENT_SECRETS="$IPF_CONFIG_DIR/youtube-client-secrets.json"
+YOUTUBE_TOKEN_FILE="$IPF_CONFIG_DIR/youtube-token.json"
 
 # ----------------------------
 # Helpers
 # ----------------------------
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
-# Find latest stable CPython 3.x.y from `pyenv install -l`
 latest_pyenv_python3() {
   pyenv install -l \
     | sed 's/^[[:space:]]*//' \
@@ -86,8 +89,17 @@ latest_pyenv_python3() {
     | tail -n 1
 }
 
+dir_mode_macos() {
+  stat -f '%Lp' "$1" 2>/dev/null || true
+}
+
+# ----------------------------
+# State
+# ----------------------------
+SKIP_VENV_SETUP=0
+
 # ============================================================
-# Phase: Homebrew
+# Phase 1: Homebrew
 # ============================================================
 ensure_brew() {
   phase "PHASE 1: Homebrew"
@@ -106,7 +118,7 @@ ensure_brew() {
 }
 
 # ============================================================
-# Phase: Brew packages
+# Phase 2: Brew packages
 # ============================================================
 ensure_brew_packages() {
   phase "PHASE 2: Brew packages"
@@ -129,7 +141,6 @@ ensure_brew_packages() {
     ok "All required brew packages already installed"
   fi
 
-  # Validate that required commands are now available
   log "Validating required commands are available..."
   local cmd_missing=()
   for cmd in "${REQUIRED_COMMANDS[@]}"; do
@@ -147,51 +158,43 @@ ensure_brew_packages() {
 }
 
 # ============================================================
-# Phase: Fast exit (already set up)
+# Phase 3: Check existing venv setup
 # ============================================================
-maybe_exit_if_already_set_up() {
+check_existing_setup() {
   phase "PHASE 3: Check existing setup"
 
   if [[ -f "$VENV_MARKER" ]]; then
     ok "Virtualenv already set up (marker found): $VENV_MARKER"
-    printf '\n' >&2
-    log "To update installed packages, run:"
-    printf '\n  brew update && brew upgrade %s\n\n' "${REQUIRED_BREW_PACKAGES[*]}" >&2
-    log "No changes made."
-    exit 0
+    log "Skipping Python/venv setup."
+    SKIP_VENV_SETUP=1
+  else
+    ok "No venv marker found; Python/venv setup will run"
   fi
-
-  ok "No venv marker found; Python/venv setup will run"
 }
 
 # ============================================================
-# Phase: pyenv initialization
+# Phase 4: pyenv initialization
 # ============================================================
 init_pyenv_for_script() {
   phase "PHASE 4: Initialize pyenv for this script"
 
-  # Make pyenv available without requiring user shell config.
   export PYENV_ROOT="${PYENV_ROOT:-"$HOME/.pyenv"}"
   export PATH="$PYENV_ROOT/bin:$PATH"
 
-  have_cmd pyenv || die "pyenv not found on PATH (expected after brew install pyenv)"
+  have_cmd pyenv || die "pyenv not found on PATH"
 
-  # Initialize shims for this process.
-  # shellcheck disable=SC1091
   eval "$(pyenv init - bash)"
-
   ok "pyenv initialized for this shell"
 }
 
 # ============================================================
-# Phase: Python via pyenv
+# Phase 5: Python via pyenv
 # ============================================================
 ensure_pyenv_python3() {
   phase "PHASE 5: Ensure pyenv Python 3"
 
   local shim_python="${PYENV_ROOT}/shims/python"
 
-  # If shim exists and is Python 3, treat as already OK.
   if [[ -x "$shim_python" ]]; then
     local v
     v="$("$shim_python" -V 2>&1 || true)"
@@ -199,39 +202,30 @@ ensure_pyenv_python3() {
       ok "pyenv shim python is already Python 3: $v"
       return 0
     fi
-    warn "pyenv shim python exists but is not Python 3 (or not working): $v"
-  else
-    warn "pyenv shim python not found at: $shim_python"
   fi
 
   log "Determining latest stable Python 3 from pyenv..."
   local latest
   latest="$(latest_pyenv_python3)"
-  [[ -n "$latest" ]] || die "Could not determine latest Python 3 version from pyenv"
+  [[ -n "$latest" ]] || die "Could not determine latest Python 3 version"
 
-  ok "Latest Python 3 (pyenv): $latest"
-
-  log "Installing Python $latest via pyenv (skips if already installed)..."
+  log "Installing Python $latest via pyenv (if needed)..."
   pyenv install -s "$latest"
-  ok "Python $latest present"
-
-  log "Setting pyenv global to $latest..."
   pyenv global "$latest"
   pyenv rehash
 
   local vv
   vv="$(python -V 2>&1 || true)"
-  [[ "$vv" == Python\ 3* ]] || die "Expected Python 3 after pyenv setup, got: $vv"
+  [[ "$vv" == Python\ 3* ]] || die "Expected Python 3, got: $vv"
   ok "Using: $vv"
 }
 
 # ============================================================
-# Phase: Python tooling (pip + virtualenv)
+# Phase 6: pip + virtualenv
 # ============================================================
 ensure_virtualenv_installed() {
   phase "PHASE 6: Ensure pip + virtualenv"
 
-  # These are safe to rerun.
   log "Upgrading pip..."
   python -m pip install --upgrade pip >/dev/null
   ok "pip upgraded"
@@ -246,18 +240,11 @@ ensure_virtualenv_installed() {
 }
 
 # ============================================================
-# Phase: Create venv + install requirements (idempotent via marker)
+# Phase 7: venv + requirements
 # ============================================================
 ensure_venv_and_requirements() {
   phase "PHASE 7: Create venv and install requirements"
 
-  # Idempotency guard: once marker exists, we never do this again.
-  if [[ -f "$VENV_MARKER" ]]; then
-    ok "venv already set up (marker found): $VENV_MARKER"
-    return 0
-  fi
-
-  # Create venv if missing
   if [[ -x "${VENV_DIR}/bin/python" ]]; then
     ok "venv exists: ${VENV_DIR}/"
   else
@@ -266,16 +253,14 @@ ensure_venv_and_requirements() {
     ok "venv created"
   fi
 
-  # Install requirements if file exists
   if [[ -f "$REQ_FILE" ]]; then
     log "Installing requirements from: $REQ_FILE"
     "${VENV_DIR}/bin/pip" install -r "$REQ_FILE"
     ok "requirements installed"
   else
-    warn "No $REQ_FILE found in $(pwd) — skipping pip install -r"
+    warn "No $REQ_FILE found — skipping pip install -r"
   fi
 
-  # Write marker only after successful setup steps
   {
     echo "setup_complete=1"
     echo "timestamp=$(ts)"
@@ -287,22 +272,64 @@ ensure_venv_and_requirements() {
 }
 
 # ============================================================
-# Phase: Final summary
+# Phase 8: IPF config directory + OAuth file checks
+# ============================================================
+check_ipf_youtube_config() {
+  phase "PHASE 8: IPF YouTube config"
+
+  if [[ -d "$IPF_CONFIG_DIR" ]]; then
+    ok "Config directory exists: $IPF_CONFIG_DIR"
+  else
+    log "Creating config directory: $IPF_CONFIG_DIR"
+    mkdir -p "$IPF_CONFIG_DIR"
+    ok "Created config directory"
+  fi
+
+  local perms
+  perms="$(dir_mode_macos "$IPF_CONFIG_DIR")"
+  if [[ "$perms" == "700" ]]; then
+    ok "Config directory permissions are correct (700)"
+  else
+    warn "Config directory permissions are ${perms:-unknown} (expected 700)"
+    chmod 700 "$IPF_CONFIG_DIR"
+    ok "Permissions corrected to 700"
+  fi
+
+  if [[ -f "$YOUTUBE_CLIENT_SECRETS" ]]; then
+    ok "Found YouTube client secrets"
+  else
+    warn "Missing YouTube client secrets:"
+    warn "  $YOUTUBE_CLIENT_SECRETS"
+    log  "Download from Bitwarden and place it at this path."
+  fi
+
+  if [[ -f "$YOUTUBE_TOKEN_FILE" ]]; then
+    ok "Found YouTube OAuth token"
+  else
+    warn "YouTube OAuth token not found:"
+    warn "  $YOUTUBE_TOKEN_FILE"
+    log  "Generate it by running:"
+    log  "  python chop_video/upload_video.py --file <video> --description <desc> --dry-run"
+    log  "Log in as the YouTube channel owner when prompted."
+  fi
+}
+
+# ============================================================
+# Phase 9: Final summary
 # ============================================================
 final_summary() {
   phase "DONE"
 
-  ok "Requirements installed and environment ready"
-  printf '\n' >&2
-  log "To update installed packages, run:"
-  printf '\n  brew update && brew upgrade %s\n\n' "${REQUIRED_BREW_PACKAGES[*]}" >&2
+  ok "Environment ready"
 
   if [[ -f "$VENV_MARKER" ]]; then
     ok "venv marker: $VENV_MARKER"
     ok "activate venv: source ${VENV_DIR}/bin/activate"
   else
-    warn "venv marker not found (unexpected)"
+    warn "venv marker not found"
   fi
+
+  ok "IPF config dir: $IPF_CONFIG_DIR (expected perms 700)"
 }
 
 # ============================================================
@@ -310,11 +337,14 @@ final_summary() {
 # ============================================================
 ensure_brew
 ensure_brew_packages
-maybe_exit_if_already_set_up
+check_existing_setup
 
-init_pyenv_for_script
-ensure_pyenv_python3
-ensure_virtualenv_installed
-ensure_venv_and_requirements
+if [[ "$SKIP_VENV_SETUP" -eq 0 ]]; then
+  init_pyenv_for_script
+  ensure_pyenv_python3
+  ensure_virtualenv_installed
+  ensure_venv_and_requirements
+fi
 
+check_ipf_youtube_config
 final_summary
