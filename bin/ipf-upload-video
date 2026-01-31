@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve repo root even if called via symlink
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+exec "$REPO_ROOT/venv/bin/python" \
+  "$REPO_ROOT/chop_video/upload_video.py" \
+  "$@"
