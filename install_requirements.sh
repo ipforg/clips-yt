@@ -28,6 +28,15 @@ set -Eeuo pipefail
 #   - Ensure ~/.config/ipf-scripts exists
 #   - Ensure permissions are 700 (owner-only)
 #   - Log whether expected OAuth files exist (no file creation)
+#
+# CLI wrapper setup (always runs)
+#   - Ensure ./bin wrappers are executable
+#   - Ensure ~/.local/bin exists and is on PATH (logs guidance if not)
+#   - Symlink wrappers from repo ./bin into ~/.local/bin so you can run:
+#       ipf-upload-video, ipf-split-video, etc.
+#
+# Notes
+#   - This script should be safe to re-run many times (idempotent).
 # ============================================================
 
 # ----------------------------
@@ -77,6 +86,12 @@ YOUTUBE_CLIENT_SECRETS="$IPF_CONFIG_DIR/youtube-client-secrets.json"
 YOUTUBE_TOKEN_FILE="$IPF_CONFIG_DIR/youtube-token.json"
 
 # ----------------------------
+# CLI wrappers (repo ./bin -> ~/.local/bin)
+# ----------------------------
+LOCAL_BIN_DIR="$HOME/.local/bin"
+REPO_BIN_DIR="" # computed at runtime
+
+# ----------------------------
 # Helpers
 # ----------------------------
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
@@ -91,6 +106,16 @@ latest_pyenv_python3() {
 
 dir_mode_macos() {
   stat -f '%Lp' "$1" 2>/dev/null || true
+}
+
+# Resolve repo root (directory containing this script).
+# Assumes install_requirements.sh lives at repo root (as in your project).
+repo_root() {
+  local script_dir
+  script_dir="$(
+    CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd
+  )"
+  printf '%s\n' "$script_dir"
 }
 
 # ----------------------------
@@ -309,13 +334,83 @@ check_ipf_youtube_config() {
     warn "YouTube OAuth token not found:"
     warn "  $YOUTUBE_TOKEN_FILE"
     log  "Generate it by running:"
-    log  "  python chop_video/upload_video.py --file <video> --description <desc> --dry-run"
+    log  "  ipf-upload-video --file <video> --description <desc> --dry-run"
     log  "Log in as the YouTube channel owner when prompted."
   fi
 }
 
 # ============================================================
-# Phase 9: Final summary
+# Phase 9: CLI wrappers (repo ./bin -> ~/.local/bin)
+# ============================================================
+setup_cli_wrappers() {
+  phase "PHASE 9: CLI wrappers"
+
+  local root
+  root="$(repo_root)"
+
+  REPO_BIN_DIR="$root/bin"
+
+  if [[ -d "$REPO_BIN_DIR" ]]; then
+    ok "Repo bin directory found: $REPO_BIN_DIR"
+  else
+    warn "Repo bin directory not found: $REPO_BIN_DIR"
+    log  "Create it and add wrappers like: $REPO_BIN_DIR/ipf-upload-video"
+    return 0
+  fi
+
+  # Ensure local bin exists
+  if [[ -d "$LOCAL_BIN_DIR" ]]; then
+    ok "Local bin directory exists: $LOCAL_BIN_DIR"
+  else
+    log "Creating local bin directory: $LOCAL_BIN_DIR"
+    mkdir -p "$LOCAL_BIN_DIR"
+    ok "Created local bin directory"
+  fi
+
+  # Best-effort permission hardening (not fatal)
+  chmod 700 "$LOCAL_BIN_DIR" 2>/dev/null || true
+
+  # Ensure wrappers are executable + symlink them into ~/.local/bin
+  shopt -s nullglob
+  local wrappers=("$REPO_BIN_DIR"/ipf-*)
+  shopt -u nullglob
+
+  if [[ "${#wrappers[@]}" -eq 0 ]]; then
+    warn "No wrappers found in $REPO_BIN_DIR (expected files named ipf-*)"
+    log  "Example: create $REPO_BIN_DIR/ipf-upload-video and $REPO_BIN_DIR/ipf-split-video"
+    return 0
+  fi
+
+  for w in "${wrappers[@]}"; do
+    local name
+    name="$(basename "$w")"
+
+    # Ensure executable bit (idempotent)
+    if [[ -x "$w" ]]; then
+      ok "Wrapper is executable: $name"
+    else
+      log "Marking wrapper executable: $name"
+      chmod +x "$w"
+      ok "Made executable: $name"
+    fi
+
+    # Create/update symlink (idempotent)
+    ln -sf "$w" "$LOCAL_BIN_DIR/$name"
+    ok "Linked: $LOCAL_BIN_DIR/$name -> $w"
+  done
+
+  # Log PATH guidance (we do not edit shell rc files automatically)
+  if [[ ":$PATH:" == *":$LOCAL_BIN_DIR:"* ]]; then
+    ok "PATH contains $LOCAL_BIN_DIR"
+  else
+    warn "PATH does not include $LOCAL_BIN_DIR"
+    log  "Add this to your shell config (e.g. ~/.zshrc):"
+    printf '  export PATH="%s:$PATH"\n' "$LOCAL_BIN_DIR" >&2
+  fi
+}
+
+# ============================================================
+# Phase 10: Final summary
 # ============================================================
 final_summary() {
   phase "DONE"
@@ -330,6 +425,7 @@ final_summary() {
   fi
 
   ok "IPF config dir: $IPF_CONFIG_DIR (expected perms 700)"
+  ok "CLI wrappers: symlinked into $LOCAL_BIN_DIR (if repo bin wrappers exist)"
 }
 
 # ============================================================
@@ -347,4 +443,5 @@ if [[ "$SKIP_VENV_SETUP" -eq 0 ]]; then
 fi
 
 check_ipf_youtube_config
+setup_cli_wrappers
 final_summary
