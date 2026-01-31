@@ -1,94 +1,102 @@
 # IPF Scripts
 
-A small, opinionated collection of local automation scripts used by the Inner Peace Foundation (IPF).
+A small, opinionated collection of local automation scripts used by the **Inner Peace Foundation (IPF)**.
 
 The goal of this repo is to provide:
+
 - **Idempotent installs**
 - **Predictable local automation**
 - **Minimal global system changes**
 - **Scripts that work equally well from Terminal, Automator, or CI**
 
-This repo intentionally avoids auto-modifying your shell environment. Any required environment changes are explicit and opt-in.
+This repository **does not automatically modify your shell environment**. Any environment changes are explicit, reviewable, and opt‑in.
 
 ---
 
-## What’s in this repo
+## Repository structure
 
-### Scripts
-Located in `scripts/`:
-- Video upload automation (YouTube OAuth)
-- NDJSON clip extraction
-- Video slicing with ffmpeg
-- Audio splitting workflows (Automator-compatible)
+```
+.
+├─ cli/                # Thin CLI wrappers (entrypoints)
+│   ├─ ipf-upload-video
+│   └─ ipf-slice-clips
+│
+├─ scripts/            # Actual implementation scripts
+│   ├─ upload_video.py
+│   ├─ slice_clips.sh
+│   ├─ extract-long-clips-ndjson.sh
+│   └─ ...
+│
+├─ shell/              # Shell snippets (NOT auto-installed)
+│   └─ ipf-scripts-env.sh
+│
+├─ install_requirements.sh
+├─ requirements.txt
+└─ README.md
+```
 
-### CLI wrappers
-Located in `bin/`:
-- `ipf-upload-video`
-- `ipf-slice-clips`
+### Why these names?
 
-These wrappers:
-- Activate the repo-managed Python virtualenv
-- Provide stable entrypoints for Automator, PATH usage, and scripting
-- Are symlinked into `~/.local/bin` by the installer
-
-### Installer
-- `install_requirements.sh`
-
-Handles:
-- Homebrew + required tools
-- Python + virtualenv (idempotent)
-- IPF config directory creation
-- CLI wrapper symlinks
-- Logging of any *manual* steps required (PATH, OAuth)
+- `cli/`  
+  Avoids conflicts with tools that assume `bin/` is special (e.g. gitingest, packaging tools).
+- `shell/`  
+  Makes it explicit that these files **affect shell environment** and must be sourced intentionally.
 
 ---
 
 ## Installation
 
-From the repo root:
+From the repository root:
 
 ```bash
 ./install_requirements.sh
 ```
 
-This script is safe to re-run.
+This installer is **safe to re-run**.
 
-It **does not**:
-- Modify your shell config
-- Modify your PATH
-- Create OAuth secrets
+### What the installer DOES
 
-Instead, it logs exactly what you need to do next.
+- Installs required tools via Homebrew (if missing)
+- Sets up Python + virtualenv (idempotent, marker-based)
+- Creates `~/.config/ipf-scripts/` with secure permissions
+- Checks for required OAuth files and logs guidance
+- Symlinks CLI wrappers into `~/.local/bin`
+- Logs *exactly* what manual steps are still required
+
+### What the installer DOES NOT do
+
+- Modify your shell rc files
+- Automatically change your PATH
+- Create OAuth secrets for you
+- Upload any videos
 
 ---
 
 ## Enabling CLI commands (recommended)
 
-The installer will symlink wrappers into:
+CLI wrappers are symlinked into:
 
 ```
 ~/.local/bin
 ```
 
-To make these commands available persistently, follow these steps **once**.
+To make these commands available **persistently**, follow these steps **once**.
 
-### 1. Install the env script
+### 1. Install the environment snippet
 
 ```bash
 mkdir -p ~/.config/ipf-scripts
-cp env/ipf-scripts.env.sh ~/.config/ipf-scripts/env.sh
+cp shell/ipf-scripts-env.sh ~/.config/ipf-scripts/env.sh
 ```
 
 ### 2. Source it from your shell config
 
-For zsh:
-
+**zsh**
 ```bash
 echo 'source "$HOME/.config/ipf-scripts/env.sh"' >> ~/.zshrc
 ```
 
-For bash:
-
+**bash**
 ```bash
 echo 'source "$HOME/.config/ipf-scripts/env.sh"' >> ~/.bashrc
 ```
@@ -107,9 +115,11 @@ ipf-slice-clips
 ```
 
 This approach is:
+
 - Persistent across reboots
-- Idempotent (no PATH duplication)
-- Fully versioned and reviewable
+- Idempotent (PATH added once)
+- Fully reviewable
+- Easy to remove
 
 ---
 
@@ -119,44 +129,55 @@ Scripts expect OAuth files at:
 
 ```
 ~/.config/ipf-scripts/
-  ├─ youtube-client-secrets.json
-  └─ youtube-token.json
+├─ youtube-client-secrets.json
+└─ youtube-token.json
 ```
 
 ### Client secrets
+
 - Download from Bitwarden
 - Place manually at the path above
+- Recommended permissions: `600`
 
 ### Token generation
-The token file is created automatically the first time you run:
+
+The token file is created automatically the **first time** you run:
 
 ```bash
 ipf-upload-video --file <video> --description <text>
 ```
 
-The script will:
-- Open a browser for OAuth
-- Save the token securely
-- Set file permissions to `600`
+What happens:
+
+- Browser opens for OAuth
+- Log in as the **channel owner**
+- Token is saved locally
+- Permissions are set to `600`
 
 ---
 
 ## Automator usage (macOS)
 
-The CLI wrappers are designed to work cleanly with Automator:
+The CLI wrappers are designed to work cleanly with Automator.
+
+### Recommended setup
 
 - Create a **Quick Action**
 - Pass selected files as arguments
-- Call:
-  ```bash
-  ipf-upload-video "$@"
-  ```
-  or
-  ```bash
-  ipf-slice-clips "$@"
-  ```
+- Use **Run Shell Script**
+- Script:
 
-Because these wrappers live in `~/.local/bin`, Automator can find them once PATH is enabled via the env script.
+```bash
+ipf-upload-video "$@"
+```
+
+or
+
+```bash
+ipf-slice-clips "$@"
+```
+
+Because wrappers live in `~/.local/bin`, Automator will find them once PATH is enabled via the env snippet.
 
 ---
 
@@ -169,6 +190,7 @@ Because these wrappers live in `~/.local/bin`, Automator can find them once PATH
 - Local-first automation
 
 If something changes your system, it should be:
+
 1. Logged
 2. Reviewable
 3. Intentional
@@ -180,7 +202,7 @@ If something changes your system, it should be:
 - Re-run `install_requirements.sh` safely at any time
 - Check logs in `~/.config/ipf-scripts/`
 - Ensure `~/.local/bin` is on PATH
-- Verify ffmpeg, jq, and pyenv are available
+- Verify `ffmpeg`, `jq`, and `pyenv` are available
 
 ---
 

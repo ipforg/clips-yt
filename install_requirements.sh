@@ -30,10 +30,17 @@ set -Eeuo pipefail
 #   - Log whether expected OAuth files exist (no file creation)
 #
 # CLI wrapper setup (always runs)
-#   - Ensure ./bin wrappers are executable
+#   - Ensure ./cli wrappers are executable
 #   - Ensure ~/.local/bin exists and is on PATH (logs guidance if not)
-#   - Symlink wrappers from repo ./bin into ~/.local/bin so you can run:
-#       ipf-upload-video, ipf-split-video, etc.
+#   - Symlink wrappers from repo ./cli into ~/.local/bin so you can run:
+#       ipf-upload-video, ipf-slice-clips, etc.
+#
+# Shell env snippet (PATH enablement)
+#   - This repo does NOT auto-edit shell rc files.
+#   - A helper snippet lives at: ./shell/ipf-scripts-env.sh
+#   - The installer logs instructions to copy it to:
+#       ~/.config/ipf-scripts/env.sh
+#     and then source that from ~/.zshrc / ~/.bashrc.
 #
 # Notes
 #   - This script should be safe to re-run many times (idempotent).
@@ -86,10 +93,15 @@ YOUTUBE_CLIENT_SECRETS="$IPF_CONFIG_DIR/youtube-client-secrets.json"
 YOUTUBE_TOKEN_FILE="$IPF_CONFIG_DIR/youtube-token.json"
 
 # ----------------------------
-# CLI wrappers (repo ./bin -> ~/.local/bin)
+# CLI wrappers (repo ./cli -> ~/.local/bin)
 # ----------------------------
 LOCAL_BIN_DIR="$HOME/.local/bin"
-REPO_BIN_DIR="" # computed at runtime
+REPO_CLI_DIR="" # computed at runtime
+
+# ----------------------------
+# Shell env snippet (repo ./shell -> copy to ~/.config/ipf-scripts/env.sh)
+# ----------------------------
+REPO_SHELL_ENV_FILE="" # computed at runtime
 
 # ----------------------------
 # Helpers
@@ -340,7 +352,7 @@ check_ipf_youtube_config() {
 }
 
 # ============================================================
-# Phase 9: CLI wrappers (repo ./bin -> ~/.local/bin)
+# Phase 9: CLI wrappers (repo ./cli -> ~/.local/bin)
 # ============================================================
 setup_cli_wrappers() {
   phase "PHASE 9: CLI wrappers"
@@ -348,13 +360,13 @@ setup_cli_wrappers() {
   local root
   root="$(repo_root)"
 
-  REPO_BIN_DIR="$root/bin"
+  REPO_CLI_DIR="$root/cli"
 
-  if [[ -d "$REPO_BIN_DIR" ]]; then
-    ok "Repo bin directory found: $REPO_BIN_DIR"
+  if [[ -d "$REPO_CLI_DIR" ]]; then
+    ok "Repo cli directory found: $REPO_CLI_DIR"
   else
-    warn "Repo bin directory not found: $REPO_BIN_DIR"
-    log  "Create it and add wrappers like: $REPO_BIN_DIR/ipf-upload-video"
+    warn "Repo cli directory not found: $REPO_CLI_DIR"
+    log  "Create it and add wrappers like: $REPO_CLI_DIR/ipf-upload-video"
     return 0
   fi
 
@@ -372,12 +384,12 @@ setup_cli_wrappers() {
 
   # Ensure wrappers are executable + symlink them into ~/.local/bin
   shopt -s nullglob
-  local wrappers=("$REPO_BIN_DIR"/ipf-*)
+  local wrappers=("$REPO_CLI_DIR"/ipf-*)
   shopt -u nullglob
 
   if [[ "${#wrappers[@]}" -eq 0 ]]; then
-    warn "No wrappers found in $REPO_BIN_DIR (expected files named ipf-*)"
-    log  "Example: create $REPO_BIN_DIR/ipf-upload-video and $REPO_BIN_DIR/ipf-split-video"
+    warn "No wrappers found in $REPO_CLI_DIR (expected files named ipf-*)"
+    log  "Example: create $REPO_CLI_DIR/ipf-upload-video and $REPO_CLI_DIR/ipf-slice-clips"
     return 0
   fi
 
@@ -409,7 +421,7 @@ setup_cli_wrappers() {
     printf '\n' >&2
     printf '  # 1) Create the env file\n' >&2
     printf '  mkdir -p ~/.config/ipf-scripts\n' >&2
-    printf '  cp "%s/env/ipf-scripts.env.sh" ~/.config/ipf-scripts/env.sh\n' "$(repo_root)" >&2
+    printf '  cp "%s/shell/ipf-scripts-env.sh" ~/.config/ipf-scripts/env.sh\n' "$(repo_root)" >&2
     printf '\n' >&2
     printf '  # 2) Source it from your shell config (zsh example)\n' >&2
     printf '  echo \'source "$HOME/.config/ipf-scripts/env.sh"\' >> ~/.zshrc\n' >&2
@@ -439,7 +451,7 @@ final_summary() {
   fi
 
   ok "IPF config dir: $IPF_CONFIG_DIR (expected perms 700)"
-  ok "CLI wrappers: symlinked into $LOCAL_BIN_DIR (if repo bin wrappers exist)"
+  ok "CLI wrappers: symlinked into $LOCAL_BIN_DIR (if repo cli wrappers exist)"
 }
 
 # ============================================================
