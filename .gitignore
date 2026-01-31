@@ -3,4 +3,6 @@
 chop_video/.env
 chop_video/slice_clips.log
 chop_video/__pycache__
-chop_video/ipf-scripts-6796b1cb66de.json
+*.apps.googleusercontent.com.json
+token.json
+mock_data/*.mp4
