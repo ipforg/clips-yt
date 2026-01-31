@@ -6,3 +6,4 @@ chop_video/__pycache__
 *.apps.googleusercontent.com.json
 token.json
 mock_data/*.mp4
+*.mp4
