@@ -1,6 +1,7 @@
 .DS_STORE
 
-chop_video/.env
+.env
+*/.env
 chop_video/slice_clips.log
 chop_video/__pycache__
 *.apps.googleusercontent.com.json
