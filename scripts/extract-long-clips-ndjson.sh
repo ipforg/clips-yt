@@ -15,6 +15,10 @@ set -Eeuo pipefail
 # Default output filename:
 #   <input filename>.ndjson
 #   e.g. /path/to/video.json -> /path/to/video.ndjson
+#
+# Notes:
+# - Output is written via a temp file first, then moved into place.
+# - The output is guaranteed to end with a trailing newline.
 # ============================================================
 
 # ----------------------------
@@ -85,6 +89,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Ensure file ends with a trailing newline (helps NDJSON tooling + bash read loops)
+ensure_trailing_newline() {
+  local f="$1"
+  [[ -f "$f" ]] || return 0
+  # If file is non-empty and last byte is not '\n', append one.
+  if [[ -s "$f" ]]; then
+    # `tail -c 1` prints last byte (may be empty for 0 bytes)
+    if [[ "$(tail -c 1 -- "$f" 2>/dev/null || true)" != $'\n' ]]; then
+      printf '\n' >> "$f"
+    fi
+  fi
+}
+
 # ============================================================
 # Argument parsing
 # ============================================================
@@ -137,7 +154,8 @@ ok "Input JSON parses"
 
 # Validate expected shape
 log "Validating input shape (.clips is an array)..."
-jq -e '(.clips | type) == "array"' "$INPUT_JSON" >/dev/null || die "Input JSON must contain .clips as an array"
+jq -e '(.clips | type) == "array"' "$INPUT_JSON" >/dev/null \
+  || die "Input JSON must contain .clips as an array"
 ok "Input JSON contains .clips[]"
 
 # ============================================================
@@ -161,8 +179,14 @@ jq -c '
 ' "$INPUT_JSON" > "$TMP_OUT"
 ok "Extraction complete"
 
-# Optional: report count (helps confirm expected output)
-count="$(wc -l < "$TMP_OUT" | tr -d ' ')"
+# Guarantee a trailing newline so the last NDJSON object is always read correctly.
+ensure_trailing_newline "$TMP_OUT"
+ok "Ensured output ends with a trailing newline"
+
+# Optional: report count (number of JSON objects written)
+count="$(jq -nR '
+  [inputs | select(length > 0) | fromjson] | length
+' "$TMP_OUT")"
 ok "Extracted ${count} clip(s)"
 
 # ============================================================
@@ -171,7 +195,13 @@ ok "Extracted ${count} clip(s)"
 step "4/5 Validate generated NDJSON"
 
 log "Validating each NDJSON line is valid JSON..."
-jq -e . < "$TMP_OUT" >/dev/null || die "Generated NDJSON failed validation (unexpected). Temp output: $TMP_OUT"
+jq -e '
+  (type == "object")
+  and (.clip_id | type == "string")
+  and (.start   | type == "string")
+  and (.end     | type == "string")
+' "$TMP_OUT" >/dev/null \
+  || die "Generated NDJSON failed validation (unexpected). Temp output: $TMP_OUT"
 ok "Generated NDJSON is valid"
 
 if [[ "$count" -eq 0 ]]; then

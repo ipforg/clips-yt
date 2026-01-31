@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Thin wrapper to run the uploader using the repo-managed venv.
+
+SCRIPT_DIR="$(
+  CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd
+)"
+REPO_ROOT="$(
+  CDPATH= cd -- "$SCRIPT_DIR/.." && pwd
+)"
+
+exec "$REPO_ROOT/venv/bin/python" \
+  "$REPO_ROOT/scripts/upload_video.py" \
+  "$@"
