@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """
 YouTube uploader (local script) using OAuth "Installed App" flow.
+
+Enhancements:
+- Always includes repo-stored default tags (one tag per line)
+- Always includes a creation timestamp tag in format: YYYY-MM-DD HHH (e.g. 2025-10-11 H08)
+- Combines: default tags + creation timestamp tag + CLI tags
+- De-duplicates tags while preserving order
+- Enforces YouTube's strict tag limit (<= 500). Fails with how many to remove if exceeded.
 """
 
 from __future__ import annotations
@@ -10,6 +17,7 @@ import logging
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Optional, Sequence, cast
@@ -43,11 +51,23 @@ TOKEN_FILE = CONFIG_DIR / "youtube-token.json"
 DEFAULT_LOG_FILE = CONFIG_DIR / "upload_video.log"
 
 # -----------------------------------------------------------------------------
+# REPO DATA (DEFAULT TAGS)
+# -----------------------------------------------------------------------------
+
+# Assumes:
+#   repo_root/
+#     scripts/upload_video.py
+#     data/youtube_default_tags.txt
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_TAGS_FILE = REPO_ROOT / "data" / "youtube_default_tags.txt"
+
+MAX_TAGS = 500
+
+# -----------------------------------------------------------------------------
 # CONSTANTS / DEFAULTS
 # -----------------------------------------------------------------------------
 
 SCOPES: list[str] = ["https://www.googleapis.com/auth/youtube.upload"]
-
 DEFAULT_MADE_FOR_KIDS: bool = False
 
 
@@ -92,7 +112,7 @@ class VideoCategory(str, Enum):
     NONPROFITS_AND_ACTIVISM = "29"
 
 
-DEFAULT_VIDEO_CATEGORY = VideoCategory.EDUCATION
+DEFAULT_VIDEO_CATEGORY = VideoCategory.NONPROFITS_AND_ACTIVISM
 DEFAULT_PRIVACY_STATUS = PrivacyStatus.UNLISTED
 
 
@@ -136,6 +156,123 @@ def configure_logging(log_file: Path, verbose: bool) -> logging.Logger:
     logger.addHandler(console)
     logger.addHandler(file_handler)
     return logger
+
+
+# -----------------------------------------------------------------------------
+# TAGS
+# -----------------------------------------------------------------------------
+
+
+def _split_tag_line(line: str) -> list[str]:
+    """
+    One tag per line is preferred, but we also tolerate commas on a line.
+
+    - trims whitespace
+    - ignores empty results
+    """
+    parts = [p.strip() for p in line.split(",")]
+    return [p for p in parts if p]
+
+
+def read_default_tags(tags_file: Path) -> list[str]:
+    """
+    Reads default tags from a repo file.
+
+    Rules:
+    - one tag per line (preferred)
+    - whitespace trimmed
+    - empty lines skipped
+    - lines beginning with '#' are ignored (allow comments)
+    - commas within a line are tolerated (split into multiple tags)
+    """
+    if not tags_file.exists():
+        raise FileNotFoundError(
+            f"Default tags file not found: {tags_file}\n"
+            f"Expected it at: {tags_file}\n"
+            "Create it with one tag per line."
+        )
+
+    raw = tags_file.read_text(encoding="utf-8")
+    tags: list[str] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            continue
+        tags.extend(_split_tag_line(s))
+    return tags
+
+
+def creation_timestamp_tag(file_path: Path) -> str:
+    """
+    Returns a tag in the format: YYYY-MM-DD HHH (e.g. 2025-10-11 H08),
+    derived from the file's creation time where available.
+
+    Notes:
+    - macOS: uses st_birthtime (creation time)
+    - Linux: birth time is not always available; we fall back to mtime
+    """
+    st = file_path.stat()
+
+    # macOS provides st_birthtime; many Linux filesystems do not.
+    birth_ts = getattr(st, "st_birthtime", None)
+    ts = float(birth_ts) if birth_ts is not None else float(st.st_mtime)
+
+    dt = datetime.fromtimestamp(ts)  # local timezone
+    return f"{dt:%Y-%m-%d} H{dt:%H}"
+
+
+def parse_tags_cli(tags_csv: str) -> list[str]:
+    """
+    Parses CLI tags, tolerating:
+    - comma-separated
+    - newline-separated (if user passes a multi-line string)
+    """
+    if not tags_csv.strip():
+        return []
+
+    tags: list[str] = []
+    for line in tags_csv.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        tags.extend(_split_tag_line(s))
+    return tags
+
+
+def dedupe_preserve_order(tags: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in tags:
+        tt = t.strip()
+        if not tt:
+            continue
+        if tt in seen:
+            continue
+        seen.add(tt)
+        out.append(tt)
+    return out
+
+
+def build_final_tags(
+    *,
+    default_tags: Sequence[str],
+    timestamp_tag: str,
+    cli_tags: Sequence[str],
+) -> list[str]:
+    final = dedupe_preserve_order([*default_tags, timestamp_tag, *cli_tags])
+
+    if len(final) > MAX_TAGS:
+        over = len(final) - MAX_TAGS
+        raise ValueError(
+            "Too many tags.\n"
+            f"Total tags after combining defaults + timestamp + CLI tags: {len(final)}\n"
+            f"Maximum allowed: {MAX_TAGS}\n"
+            f"You must remove at least: {over} tag(s)."
+        )
+
+    return final
 
 
 # -----------------------------------------------------------------------------
@@ -226,11 +363,14 @@ def upload_video(
     }
 
     if dry_run:
-        logger.info("[DRY RUN] Would upload %s", file_path)
+        logger.info("[DRY RUN] UPLOAD COMMAND DATA")
+        logger.info("[DRY RUN] file=%s", file_path)
         logger.info("[DRY RUN] title=%r", title)
         logger.info("[DRY RUN] category=%s", category.name)
         logger.info("[DRY RUN] privacy=%s", privacy_status.value)
         logger.info("[DRY RUN] made_for_kids=%s", made_for_kids)
+        logger.info("[DRY RUN] tags_count=%s", len(tags))
+        logger.debug("[DRY RUN] tags=%s", list(tags))
         logger.debug("[DRY RUN] request_body=%s", request_body)
         return None
 
@@ -294,7 +434,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         default=DEFAULT_PRIVACY_STATUS.value,
     )
 
-    parser.add_argument("--tags", default="", help="Comma-separated tags")
+    parser.add_argument("--tags", default="", help="Comma-separated tags (extra tags)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--verbose", action="store_true")
 
@@ -317,7 +457,31 @@ def main(argv: Sequence[str]) -> int:
     title = args.title or default_title_from_file(args.file)
     category = VideoCategory[args.category]
     privacy = PrivacyStatus(args.privacy)
-    tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+
+    # Build tags:
+    # - defaults from repo file
+    # - creation timestamp tag (YYYY-MM-DD HHH)
+    # - CLI tags
+    try:
+        default_tags = read_default_tags(DEFAULT_TAGS_FILE)
+        ts_tag = creation_timestamp_tag(args.file)
+        cli_tags = parse_tags_cli(args.tags)
+
+        final_tags = build_final_tags(
+            default_tags=default_tags,
+            timestamp_tag=ts_tag,
+            cli_tags=cli_tags,
+        )
+
+        logger.info("Default tags file: %s", DEFAULT_TAGS_FILE)
+        logger.info("Default tags count: %s", len(default_tags))
+        logger.info("Timestamp tag: %s", ts_tag)
+        logger.info("CLI tags count: %s", len(cli_tags))
+        logger.info("Final tags count: %s (max %s)", len(final_tags), MAX_TAGS)
+
+    except Exception as e:
+        logger.error("Tag preparation failed: %s", e)
+        return 1
 
     paths = OAuthPaths(
         client_secrets_file=CLIENT_SECRETS_FILE,
@@ -334,7 +498,7 @@ def main(argv: Sequence[str]) -> int:
             title=title,
             description=args.description,
             category=category,
-            tags=tags,
+            tags=final_tags,
             privacy_status=privacy,
             made_for_kids=DEFAULT_MADE_FOR_KIDS,
             dry_run=args.dry_run,
