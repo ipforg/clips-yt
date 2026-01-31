@@ -2,18 +2,22 @@
 """
 YouTube uploader (local script) using OAuth "Installed App" flow.
 
-Key features:
-- Uses a repo-managed description template from: data/youtube_description_template.txt
-- Uses default tags (one per line) from: data/youtube_default_tags.txt
-- Adds a creation timestamp tag per upload: "YYYY-MM-DD HHH" (e.g. "2025-10-11 H08")
-- Final tag list = default tags + creation timestamp tag + CLI tags
-- STRICT: tag count must be <= 500, or the script fails with how many to remove
+Adds IPF-specific defaults:
+- Default tags loaded from: data/youtube_default_tags.txt (one tag per line)
+- Automatic creation-timestamp tag: "YYYY-MM-DD HHH" (file creation time)
+- Description template loaded from: data/youtube_description_template.txt
+- Enforces max tag count (<= 500), and description validation
+
+Dry-run behavior:
+- Still validates inputs (file exists, template/tag files exist, tag limit, description sanitization/length).
+- Skips OAuth and network calls (no token refresh, no API client creation).
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -51,12 +55,21 @@ TOKEN_FILE = CONFIG_DIR / "youtube-token.json"
 DEFAULT_LOG_FILE = CONFIG_DIR / "upload_video.log"
 
 # -----------------------------------------------------------------------------
-# REPO DATA FILES
+# REPO FILE LOCATIONS
 # -----------------------------------------------------------------------------
 
-REPO_DATA_DIRNAME = "data"
-DEFAULT_TAGS_FILENAME = "youtube_default_tags.txt"
-DESCRIPTION_TEMPLATE_FILENAME = "youtube_description_template.txt"
+
+def repo_root() -> Path:
+    """
+    Resolve repo root based on this file's location.
+
+    Assumes this script lives at: <repo>/scripts/upload_video.py
+    """
+    return Path(__file__).resolve().parents[1]
+
+
+DEFAULT_TAGS_FILE = repo_root() / "data" / "youtube_default_tags.txt"
+DESCRIPTION_TEMPLATE_FILE = repo_root() / "data" / "youtube_description_template.txt"
 
 # -----------------------------------------------------------------------------
 # CONSTANTS / DEFAULTS
@@ -66,15 +79,24 @@ SCOPES: list[str] = ["https://www.googleapis.com/auth/youtube.upload"]
 
 DEFAULT_MADE_FOR_KIDS: bool = False
 
-DEFAULT_DESCRIPTION_TEMPLATE = (
-    "An excerpt from Enlightened Teacher Rohan's Satsang interactions.\n"
-    "Recorded on {HUMAN_READABLE_DATE}."
-)
+# YouTube description limit is commonly documented as 5,000 characters.
+# We enforce it strictly to avoid API 400 invalidDescription failures.
+MAX_DESCRIPTION_CHARS: int = 5000
 
-MAX_TAG_ITEMS = 500
+# Your strict requirement:
+MAX_TAGS: int = 500  # STRICT
+
+# Guard against accidentally uploading placeholders.
+PLACEHOLDER_MARKERS: tuple[str, ...] = ("<<<", ">>>")
+
+DEFAULT_DESCRIPTION_TEMPLATE: str = (
+    "An excerpt from Enlightened Teacher Rohan's Satsang interactions. "
+    "Recorded on {human_date}."
+)
 
 
 def default_title_from_file(file_path: Path) -> str:
+    """Derive a human-readable title from a filename."""
     return file_path.stem.replace("_", " ").strip()
 
 
@@ -114,10 +136,8 @@ class VideoCategory(str, Enum):
     NONPROFITS_AND_ACTIVISM = "29"
 
 
-# 🔁 UPDATED DEFAULT
 DEFAULT_VIDEO_CATEGORY = VideoCategory.NONPROFITS_AND_ACTIVISM
 DEFAULT_PRIVACY_STATUS = PrivacyStatus.UNLISTED
-
 
 # -----------------------------------------------------------------------------
 # DATA STRUCTURES
@@ -152,6 +172,7 @@ def configure_logging(log_file: Path, verbose: bool) -> logging.Logger:
     console.setLevel(logging.DEBUG if verbose else logging.INFO)
     console.setFormatter(fmt)
 
+    log_file.parent.mkdir(parents=True, exist_ok=True)
     file_handler = logging.FileHandler(log_file, encoding="utf-8")
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(fmt)
@@ -162,111 +183,191 @@ def configure_logging(log_file: Path, verbose: bool) -> logging.Logger:
 
 
 # -----------------------------------------------------------------------------
-# FILE TIME HELPERS
+# FILE TIME + FORMATTING
 # -----------------------------------------------------------------------------
 
 
-def file_creation_timestamp_local(file_path: Path) -> float:
+def file_creation_timestamp(file_path: Path) -> float:
+    """
+    Best-effort "creation time" (epoch seconds).
+
+    On macOS, st_birthtime is true creation time.
+    On other platforms, we fall back to mtime.
+    """
     st = file_path.stat()
-    birthtime = getattr(st, "st_birthtime", None)
-    return float(birthtime if birthtime is not None else st.st_ctime)
+
+    birth = getattr(st, "st_birthtime", None)
+    if isinstance(birth, (int, float)) and birth > 0:
+        return float(birth)
+
+    return float(st.st_mtime)
 
 
-def ordinal_suffix(n: int) -> str:
-    if 10 <= (n % 100) <= 13:
-        return "th"
-    return {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+def creation_timestamp_tag(file_path: Path) -> str:
+    """
+    Format: YYYY-MM-DD HHH (hour in 24h with 'H' prefix)
+    Example: 2025-10-11 H08
+    """
+    ts = file_creation_timestamp(file_path)
+    dt = datetime.fromtimestamp(ts)
+    return dt.strftime("%Y-%m-%d H%H")
 
 
-def human_readable_date_from_ts(ts_seconds: float) -> str:
-    dt = datetime.fromtimestamp(ts_seconds)
-    return f"{dt.strftime('%A')} {dt.day}{ordinal_suffix(dt.day)} {dt.strftime('%B')} {dt.year}"
+def _ordinal(n: int) -> str:
+    if 10 <= (n % 100) <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
 
 
-def creation_timestamp_tag(ts_seconds: float) -> str:
-    dt = datetime.fromtimestamp(ts_seconds)
-    return f"{dt.strftime('%Y-%m-%d')} H{dt.strftime('%H')}"
+def human_readable_date(file_path: Path) -> str:
+    """
+    Example: Saturday 23rd January 2024
+    """
+    ts = file_creation_timestamp(file_path)
+    dt = datetime.fromtimestamp(ts)
+    weekday = dt.strftime("%A")
+    day = _ordinal(dt.day)
+    month = dt.strftime("%B")
+    year = dt.strftime("%Y")
+    return f"{weekday} {day} {month} {year}"
 
 
 # -----------------------------------------------------------------------------
-# REPO PATH HELPERS
+# DEFAULT TAGS
 # -----------------------------------------------------------------------------
 
 
-def repo_root_from_this_file() -> Path:
-    return Path(__file__).resolve().parent.parent
-
-
-def repo_data_path(filename: str) -> Path:
-    return repo_root_from_this_file() / REPO_DATA_DIRNAME / filename
-
-
-def read_text_file_or_fail(path: Path, *, purpose: str) -> str:
+def load_default_tags(path: Path) -> list[str]:
+    """
+    One tag per line.
+    - Whitespace trimmed
+    - Empty lines ignored
+    - Lines starting with # ignored
+    """
     if not path.exists():
-        raise FileNotFoundError(f"Missing required {purpose} file: {path}")
-    return path.read_text(encoding="utf-8")
+        raise FileNotFoundError(f"Missing default tags file: {path}")
+
+    tags: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            continue
+        tags.append(line)
+
+    return tags
 
 
-# -----------------------------------------------------------------------------
-# TAG HANDLING
-# -----------------------------------------------------------------------------
-
-
-def parse_tags_csv(csv: str) -> list[str]:
-    return [p.strip() for p in csv.split(",") if p.strip()]
-
-
-def read_default_tags_one_per_line(path: Path) -> list[str]:
-    raw = read_text_file_or_fail(path, purpose="default tags")
-    return [
-        line.strip()
-        for line in raw.splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
+def parse_cli_tags(raw: str) -> list[str]:
+    """
+    CLI tags are comma-separated.
+    Whitespace trimmed; empty entries ignored.
+    """
+    if not raw:
+        return []
+    return [t.strip() for t in raw.split(",") if t.strip()]
 
 
 def dedupe_preserve_order(items: Sequence[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for x in items:
-        if x not in seen:
-            seen.add(x)
-            out.append(x)
+        if x in seen:
+            continue
+        seen.add(x)
+        out.append(x)
     return out
 
 
-def build_final_tags(*, default_tags: Sequence[str], creation_tag: str, cli_tags: Sequence[str]) -> list[str]:
-    final = dedupe_preserve_order(
-        list(default_tags) + [creation_tag] + list(cli_tags)
+def validate_tag_count(tags: Sequence[str]) -> None:
+    if len(tags) <= MAX_TAGS:
+        return
+
+    over = len(tags) - MAX_TAGS
+    raise ValueError(
+        f"Too many tags: {len(tags)} (max {MAX_TAGS}). "
+        f"Remove at least {over} tag(s) and try again."
     )
 
-    if len(final) > MAX_TAG_ITEMS:
+
+# -----------------------------------------------------------------------------
+# DESCRIPTION TEMPLATE
+# -----------------------------------------------------------------------------
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
+
+
+def load_description_template(path: Path) -> str:
+    if not path.exists():
+        raise FileNotFoundError(f"Missing description template file: {path}")
+    return path.read_text(encoding="utf-8").strip("\n")
+
+
+def sanitize_and_validate_description(desc: str) -> str:
+    """
+    YouTube may reject certain control characters and over-long descriptions.
+    We also normalize newlines to '\n' to keep the payload consistent.
+
+    Additionally:
+    - Fail if placeholder markers remain (e.g. <<< >>>).
+      This makes --dry-run fail in the same way your real run *should* fail,
+      before sending invalid metadata to the API.
+    """
+    desc = desc.replace("\r\n", "\n").replace("\r", "\n")
+    desc = _CONTROL_CHARS_RE.sub("", desc)
+    desc = desc.strip()
+
+    if not desc:
+        raise ValueError("Video description is empty after sanitization.")
+
+    for marker in PLACEHOLDER_MARKERS:
+        if marker in desc:
+            raise ValueError(
+                "Video description appears to contain placeholder markers "
+                f"({', '.join(PLACEHOLDER_MARKERS)}). Replace placeholders before uploading."
+            )
+
+    if len(desc) > MAX_DESCRIPTION_CHARS:
+        over = len(desc) - MAX_DESCRIPTION_CHARS
         raise ValueError(
-            f"Too many tags: {len(final)} (max {MAX_TAG_ITEMS}). "
-            f"Remove at least {len(final) - MAX_TAG_ITEMS} tag(s)."
+            f"Video description is too long: {len(desc)} chars (max {MAX_DESCRIPTION_CHARS}). "
+            f"Remove at least {over} character(s)."
         )
-    return final
+
+    return desc
 
 
-# -----------------------------------------------------------------------------
-# DESCRIPTION
-# -----------------------------------------------------------------------------
-
-
-def build_final_description(
+def build_description(
     *,
-    user_description: Optional[str],
-    default_description: str,
-    template_body: str,
+    file_path: Path,
+    template: str,
+    description_top: Optional[str],
     timestamps: Optional[str],
 ) -> str:
-    parts = [
-        (user_description or default_description).strip(),
-        template_body.strip(),
-    ]
-    if timestamps and timestamps.strip():
-        parts.append(timestamps.strip())
-    return "\n\n".join(parts) + "\n"
+    """
+    Final description format:
+
+      <description_top_or_default>
+      <blank line>
+      <template>
+      <blank line?>
+      <timestamps?>
+    """
+    human_date = human_readable_date(file_path)
+    top = (description_top or DEFAULT_DESCRIPTION_TEMPLATE.format(human_date=human_date)).strip()
+
+    parts: list[str] = [top, template]
+
+    if timestamps is not None:
+        ts_block = timestamps.strip()
+        if ts_block:
+            parts.append(ts_block)
+
+    final = "\n\n".join(parts)
+    return sanitize_and_validate_description(final)
 
 
 # -----------------------------------------------------------------------------
@@ -274,13 +375,20 @@ def build_final_description(
 # -----------------------------------------------------------------------------
 
 
-def get_credentials(paths: OAuthPaths, scopes: Sequence[str], logger: logging.Logger) -> Credentials:
+def get_credentials(
+    paths: OAuthPaths,
+    scopes: Sequence[str],
+    logger: logging.Logger,
+) -> Credentials:
     if not paths.client_secrets_file.exists():
-        raise FileNotFoundError(f"Missing OAuth client secrets file: {paths.client_secrets_file}")
+        raise FileNotFoundError(
+            f"Missing OAuth client secrets file: {paths.client_secrets_file}"
+        )
 
     creds: Optional[Credentials] = None
 
     if paths.token_file.exists():
+        logger.debug("Loading OAuth token from %s", paths.token_file)
         creds = Credentials.from_authorized_user_file(str(paths.token_file), scopes)
 
     if not creds or not creds.valid:
@@ -289,11 +397,22 @@ def get_credentials(paths: OAuthPaths, scopes: Sequence[str], logger: logging.Lo
             creds.refresh(Request())
         else:
             logger.info("Starting OAuth browser flow")
-            flow = InstalledAppFlow.from_client_secrets_file(str(paths.client_secrets_file), scopes)
+            flow = InstalledAppFlow.from_client_secrets_file(
+                str(paths.client_secrets_file), scopes
+            )
             creds = flow.run_local_server(port=0)
 
         paths.token_file.write_text(creds.to_json(), encoding="utf-8")
-        paths.token_file.chmod(0o600)
+
+        # 🔐 Secure the token immediately
+        try:
+            paths.token_file.chmod(0o600)
+            logger.debug("Set permissions 600 on %s", paths.token_file)
+        except PermissionError:
+            logger.warning(
+                "Could not chmod token file; please ensure it is not world-readable."
+            )
+
         logger.info("Saved OAuth token to %s", paths.token_file)
 
     return creds
@@ -319,6 +438,7 @@ def upload_video(
     privacy_status: PrivacyStatus,
     made_for_kids: bool,
     dry_run: bool,
+    verbose: bool,
     logger: logging.Logger,
 ) -> Optional[str]:
     if not file_path.exists():
@@ -346,8 +466,15 @@ def upload_video(
         logger.info("[DRY RUN] privacy=%s", privacy_status.value)
         logger.info("[DRY RUN] made_for_kids=%s", made_for_kids)
         logger.info("[DRY RUN] tags_count=%s", len(tags))
-        logger.debug("[DRY RUN] tags=%s", list(tags))
-        logger.debug("[DRY RUN] description:\n%s", description)
+        logger.info("[DRY RUN] description_chars=%s", len(description))
+
+        if verbose:
+            logger.debug("[DRY RUN] tags=%s", list(tags))
+            logger.debug("[DRY RUN] description:\n%s", description)
+        else:
+            first_line = description.splitlines()[0] if description else ""
+            logger.info("[DRY RUN] description_first_line=%r", first_line)
+
         return None
 
     logger.info("Starting upload: %s", file_path)
@@ -372,7 +499,11 @@ def upload_video(
                 logger.info("Upload progress: %.0f%%", progress * 100)
 
     video_id = cast(str, response["id"])
-    logger.info("Upload complete in %.1fs (video id: %s)", time.time() - start, video_id)
+    logger.info(
+        "Upload complete in %.1fs (video id: %s)",
+        time.time() - start,
+        video_id,
+    )
     return video_id
 
 
@@ -382,15 +513,39 @@ def upload_video(
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Upload a video to YouTube using OAuth.")
+    parser = argparse.ArgumentParser(
+        description="Upload a video to YouTube using OAuth (Installed App flow).",
+    )
 
-    parser.add_argument("--file", required=True, type=Path)
-    parser.add_argument("--description")
-    parser.add_argument("--timestamps")
-    parser.add_argument("--title")
-    parser.add_argument("--category", choices=[c.name for c in VideoCategory], default=DEFAULT_VIDEO_CATEGORY.name)
-    parser.add_argument("--privacy", choices=[p.value for p in PrivacyStatus], default=DEFAULT_PRIVACY_STATUS.value)
-    parser.add_argument("--tags", default="")
+    parser.add_argument("--file", required=True, type=Path, help="Video file path")
+
+    parser.add_argument(
+        "--description",
+        help="Custom first paragraph. If omitted, a default is generated from file creation date.",
+    )
+    parser.add_argument(
+        "--timestamps",
+        help="Optional timestamps block appended to the end of the description.",
+    )
+
+    parser.add_argument(
+        "--title",
+        help="Video title (default: derived from filename)",
+    )
+
+    parser.add_argument(
+        "--category",
+        choices=[c.name for c in VideoCategory],
+        default=DEFAULT_VIDEO_CATEGORY.name,
+    )
+
+    parser.add_argument(
+        "--privacy",
+        choices=[p.value for p in PrivacyStatus],
+        default=DEFAULT_PRIVACY_STATUS.value,
+    )
+
+    parser.add_argument("--tags", default="", help="Comma-separated tags (added to defaults)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--verbose", action="store_true")
 
@@ -403,53 +558,90 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str]) -> int:
+    # Ensure config directory exists early
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
     args = parse_args(argv)
+    logger = configure_logging(DEFAULT_LOG_FILE, verbose=args.verbose)
 
-    logger = configure_logging(DEFAULT_LOG_FILE, args.verbose)
+    try:
+        file_path: Path = args.file
 
-    created_ts = file_creation_timestamp_local(args.file)
-    human_date = human_readable_date_from_ts(created_ts)
+        # Validate video file path early (dry-run should validate too)
+        if not file_path.exists():
+            raise FileNotFoundError(f"Video file not found: {file_path}")
 
-    template_body = read_text_file_or_fail(
-        repo_data_path(DESCRIPTION_TEMPLATE_FILENAME),
-        purpose="description template",
-    )
+        title = args.title or default_title_from_file(file_path)
+        category = VideoCategory[args.category]
+        privacy = PrivacyStatus(args.privacy)
 
-    final_description = build_final_description(
-        user_description=args.description,
-        default_description=DEFAULT_DESCRIPTION_TEMPLATE.format(HUMAN_READABLE_DATE=human_date),
-        template_body=template_body,
-        timestamps=args.timestamps,
-    )
+        # Validate + build tags (dry-run should validate too)
+        default_tags = load_default_tags(DEFAULT_TAGS_FILE)
+        timestamp_tag = creation_timestamp_tag(file_path)
+        cli_tags = parse_cli_tags(args.tags)
 
-    final_tags = build_final_tags(
-        default_tags=read_default_tags_one_per_line(repo_data_path(DEFAULT_TAGS_FILENAME)),
-        creation_tag=creation_timestamp_tag(created_ts),
-        cli_tags=parse_tags_csv(args.tags),
-    )
+        final_tags = dedupe_preserve_order(default_tags + [timestamp_tag] + cli_tags)
+        validate_tag_count(final_tags)
 
-    creds = get_credentials(
-        OAuthPaths(CLIENT_SECRETS_FILE, TOKEN_FILE),
-        SCOPES,
-        logger,
-    )
+        # Validate + build description (dry-run should validate too)
+        template = load_description_template(DESCRIPTION_TEMPLATE_FILE)
+        description = build_description(
+            file_path=file_path,
+            template=template,
+            description_top=args.description,
+            timestamps=args.timestamps,
+        )
 
-    upload_video(
-        build_youtube_client(creds),
-        args.file,
-        title=args.title or default_title_from_file(args.file),
-        description=final_description,
-        category=VideoCategory[args.category],
-        tags=final_tags,
-        privacy_status=PrivacyStatus(args.privacy),
-        made_for_kids=DEFAULT_MADE_FOR_KIDS,
-        dry_run=args.dry_run,
-        logger=logger,
-    )
+        # IMPORTANT: Dry-run still validates inputs, but does NOT touch OAuth/network.
+        if args.dry_run:
+            upload_video(
+                youtube=cast(Resource, None),  # unused in dry-run
+                file_path=file_path,
+                title=title,
+                description=description,
+                category=category,
+                tags=final_tags,
+                privacy_status=privacy,
+                made_for_kids=DEFAULT_MADE_FOR_KIDS,
+                dry_run=True,
+                verbose=args.verbose,
+                logger=logger,
+            )
+            logger.info("Done.")
+            return 0
 
-    logger.info("Done.")
-    return 0
+        # Non-dry-run: proceed with OAuth + upload
+        paths = OAuthPaths(
+            client_secrets_file=CLIENT_SECRETS_FILE,
+            token_file=TOKEN_FILE,
+        )
+
+        creds = get_credentials(paths, SCOPES, logger)
+        youtube = build_youtube_client(creds)
+
+        upload_video(
+            youtube,
+            file_path,
+            title=title,
+            description=description,
+            category=category,
+            tags=final_tags,
+            privacy_status=privacy,
+            made_for_kids=DEFAULT_MADE_FOR_KIDS,
+            dry_run=False,
+            verbose=args.verbose,
+            logger=logger,
+        )
+
+        logger.info("Done.")
+        return 0
+
+    except HttpError:
+        logger.exception("YouTube API error")
+        return 2
+    except Exception as e:
+        logger.exception("Upload failed: %s", e)
+        return 1
 
 
 if __name__ == "__main__":
