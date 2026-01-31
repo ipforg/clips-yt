@@ -22,63 +22,37 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
 # -----------------------------------------------------------------------------
-# USAGE / HELP TEXT
+# CONFIG DIRECTORY (FIXED, NON-RELATIVE)
 # -----------------------------------------------------------------------------
 
-USAGE = """
-Defaults
---------
-If not explicitly provided:
-- title            → derived from filename
-- category         → EDUCATION
-- privacy          → unlisted
-- audience         → not made for kids
 
-Examples
---------
-Dry run (print what would be uploaded, no network calls):
+def ipf_config_dir() -> Path:
+    """
+    Fixed config directory for IPF automation scripts.
 
-  python chop_video/upload_video.py \\
-    --file MOCK_2026-01-14.mp4 \\
-    --description "Test upload" \\
-    --dry-run
+    Location:
+        ~/.config/ipf-scripts/
+    """
+    return Path.home() / ".config" / "ipf-scripts"
 
-Real upload:
 
-  python chop_video/upload_video.py \\
-    --file MOCK_2026-01-14.mp4 \\
-    --description "Weekly satsang recording" \\
-    --tags "ipf,satsang,meditation"
-"""
+CONFIG_DIR = ipf_config_dir()
+
+CLIENT_SECRETS_FILE = CONFIG_DIR / "youtube-client-secrets.json"
+TOKEN_FILE = CONFIG_DIR / "youtube-token.json"
+DEFAULT_LOG_FILE = CONFIG_DIR / "upload_video.log"
 
 # -----------------------------------------------------------------------------
-# CONSTANTS
+# CONSTANTS / DEFAULTS
 # -----------------------------------------------------------------------------
 
 SCOPES: list[str] = ["https://www.googleapis.com/auth/youtube.upload"]
 
-DEFAULT_CLIENT_SECRETS_FILE = Path(
-    "client_secret_1059001964114-v4jcp7ac40qjcv4qm88ssv0b6fjfgjh9.apps.googleusercontent.com.json"
-)
-DEFAULT_TOKEN_FILE = Path("token.json")
-DEFAULT_LOG_FILE = Path("upload_video.log")
-
-# Defaults expressed via domain types (no magic strings):
-# - Category: Education
-# - Privacy: Unlisted
-# - Audience: Not made for kids
-DEFAULT_VIDEO_CATEGORY: "VideoCategory"  # forward reference (enum defined below)
-DEFAULT_PRIVACY_STATUS: "PrivacyStatus"
 DEFAULT_MADE_FOR_KIDS: bool = False
 
 
 def default_title_from_file(file_path: Path) -> str:
-    """
-    Derive a human-readable title from a filename.
-
-    Example:
-        "MOCK_2026-01-14_good_intro.mp4" -> "MOCK 2026-01-14 good intro"
-    """
+    """Derive a human-readable title from a filename."""
     return file_path.stem.replace("_", " ").strip()
 
 
@@ -88,8 +62,6 @@ def default_title_from_file(file_path: Path) -> str:
 
 
 class PrivacyStatus(str, Enum):
-    """Valid values for YouTube video privacyStatus."""
-
     PUBLIC = "public"
     UNLISTED = "unlisted"
     PRIVATE = "private"
@@ -98,9 +70,6 @@ class PrivacyStatus(str, Enum):
 class VideoCategory(str, Enum):
     """
     YouTube video category IDs.
-
-    Maps friendly names to the numeric IDs required by the YouTube Data API
-    for `snippet.categoryId`.
 
     Reference:
         https://developers.google.com/youtube/v3/docs/videoCategories/list
@@ -123,7 +92,6 @@ class VideoCategory(str, Enum):
     NONPROFITS_AND_ACTIVISM = "29"
 
 
-# Now that enums exist, bind typed defaults.
 DEFAULT_VIDEO_CATEGORY = VideoCategory.EDUCATION
 DEFAULT_PRIVACY_STATUS = PrivacyStatus.UNLISTED
 
@@ -182,7 +150,7 @@ def get_credentials(
 ) -> Credentials:
     if not paths.client_secrets_file.exists():
         raise FileNotFoundError(
-            f"Missing OAuth client file: {paths.client_secrets_file}"
+            f"Missing OAuth client secrets file: {paths.client_secrets_file}"
         )
 
     creds: Optional[Credentials] = None
@@ -203,6 +171,16 @@ def get_credentials(
             creds = flow.run_local_server(port=0)
 
         paths.token_file.write_text(creds.to_json(), encoding="utf-8")
+
+        # 🔐 Secure the token immediately
+        try:
+            paths.token_file.chmod(0o600)
+            logger.debug("Set permissions 600 on %s", paths.token_file)
+        except PermissionError:
+            logger.warning(
+                "Could not chmod token file; please ensure it is not world-readable."
+            )
+
         logger.info("Saved OAuth token to %s", paths.token_file)
 
     return creds
@@ -221,7 +199,6 @@ def upload_video(
     youtube: Resource,
     file_path: Path,
     *,
-    # Keyword-only arguments to avoid accidental ordering bugs.
     title: str,
     description: str,
     category: VideoCategory,
@@ -251,7 +228,7 @@ def upload_video(
     if dry_run:
         logger.info("[DRY RUN] Would upload %s", file_path)
         logger.info("[DRY RUN] title=%r", title)
-        logger.info("[DRY RUN] category=%s (%s)", category.name, category.value)
+        logger.info("[DRY RUN] category=%s", category.name)
         logger.info("[DRY RUN] privacy=%s", privacy_status.value)
         logger.info("[DRY RUN] made_for_kids=%s", made_for_kids)
         logger.debug("[DRY RUN] request_body=%s", request_body)
@@ -280,7 +257,9 @@ def upload_video(
 
     video_id = cast(str, response["id"])
     logger.info(
-        "Upload complete in %.1fs (video id: %s)", time.time() - start, video_id
+        "Upload complete in %.1fs (video id: %s)",
+        time.time() - start,
+        video_id,
     )
     return video_id
 
@@ -293,8 +272,6 @@ def upload_video(
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Upload a video to YouTube using OAuth (Installed App flow).",
-        epilog=USAGE,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
     parser.add_argument("--file", required=True, type=Path, help="Video file path")
@@ -309,36 +286,17 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--category",
         choices=[c.name for c in VideoCategory],
         default=DEFAULT_VIDEO_CATEGORY.name,
-        help=f"Video category (default: {DEFAULT_VIDEO_CATEGORY.name})",
     )
 
     parser.add_argument(
         "--privacy",
         choices=[p.value for p in PrivacyStatus],
         default=DEFAULT_PRIVACY_STATUS.value,
-        help=f"Privacy status (default: {DEFAULT_PRIVACY_STATUS.value})",
     )
 
     parser.add_argument("--tags", default="", help="Comma-separated tags")
-
-    parser.add_argument("--dry-run", action="store_true", help="Do not upload")
-    parser.add_argument(
-        "--verbose", action="store_true", help="Verbose console logging"
-    )
-    parser.add_argument(
-        "--log-file", default=str(DEFAULT_LOG_FILE), help="Log file path"
-    )
-
-    parser.add_argument(
-        "--client-secrets",
-        default=str(DEFAULT_CLIENT_SECRETS_FILE),
-        help="OAuth client secrets JSON",
-    )
-    parser.add_argument(
-        "--token-file",
-        default=str(DEFAULT_TOKEN_FILE),
-        help="OAuth token cache file",
-    )
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
 
     return parser.parse_args(argv)
 
@@ -349,9 +307,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str]) -> int:
+    # Ensure config directory exists early
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
     args = parse_args(argv)
 
-    logger = configure_logging(Path(args.log_file), verbose=args.verbose)
+    logger = configure_logging(DEFAULT_LOG_FILE, verbose=args.verbose)
 
     title = args.title or default_title_from_file(args.file)
     category = VideoCategory[args.category]
@@ -359,8 +320,8 @@ def main(argv: Sequence[str]) -> int:
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
 
     paths = OAuthPaths(
-        client_secrets_file=Path(args.client_secrets),
-        token_file=Path(args.token_file),
+        client_secrets_file=CLIENT_SECRETS_FILE,
+        token_file=TOKEN_FILE,
     )
 
     try:
