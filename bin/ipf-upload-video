@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
-# Resolve repo root even if called via symlink
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Thin wrapper to run the uploader using the repo-managed venv.
+
+SCRIPT_DIR="$(
+  CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd
+)"
+REPO_ROOT="$(
+  CDPATH= cd -- "$SCRIPT_DIR/.." && pwd
+)"
 
 exec "$REPO_ROOT/venv/bin/python" \
-  "$REPO_ROOT/chop_video/upload_video.py" \
+  "$REPO_ROOT/scripts/upload_video.py" \
   "$@"

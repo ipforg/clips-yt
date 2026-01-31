@@ -404,8 +404,22 @@ setup_cli_wrappers() {
     ok "PATH contains $LOCAL_BIN_DIR"
   else
     warn "PATH does not include $LOCAL_BIN_DIR"
-    log  "Add this to your shell config (e.g. ~/.zshrc):"
-    printf '  export PATH="%s:$PATH"\n' "$LOCAL_BIN_DIR" >&2
+
+    log "To enable IPF command-line tools persistently, run the following ONCE:"
+    printf '\n' >&2
+    printf '  # 1) Create the env file\n' >&2
+    printf '  mkdir -p ~/.config/ipf-scripts\n' >&2
+    printf '  cp "%s/env/ipf-scripts.env.sh" ~/.config/ipf-scripts/env.sh\n' "$(repo_root)" >&2
+    printf '\n' >&2
+    printf '  # 2) Source it from your shell config (zsh example)\n' >&2
+    printf '  echo \'source "$HOME/.config/ipf-scripts/env.sh"\' >> ~/.zshrc\n' >&2
+    printf '\n' >&2
+    printf '  # 3) Reload your shell\n' >&2
+    printf '  source ~/.zshrc\n' >&2
+    printf '\n' >&2
+    printf 'After this, you can run:\n' >&2
+    printf '  ipf-upload-video\n' >&2
+    printf '  ipf-slice-clips\n' >&2
   fi
 }
 
