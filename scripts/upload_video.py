@@ -2,12 +2,12 @@
 """
 YouTube uploader (local script) using OAuth "Installed App" flow.
 
-Enhancements:
-- Always includes repo-stored default tags (one tag per line)
-- Always includes a creation timestamp tag in format: YYYY-MM-DD HHH (e.g. 2025-10-11 H08)
-- Combines: default tags + creation timestamp tag + CLI tags
-- De-duplicates tags while preserving order
-- Enforces YouTube's strict tag limit (<= 500). Fails with how many to remove if exceeded.
+Key features:
+- Uses a repo-managed description template from: data/youtube_description_template.txt
+- Uses default tags (one per line) from: data/youtube_default_tags.txt
+- Adds a creation timestamp tag per upload: "YYYY-MM-DD HHH" (e.g. "2025-10-11 H08")
+- Final tag list = default tags + creation timestamp tag + CLI tags
+- STRICT: tag count must be <= 500, or the script fails with how many to remove
 """
 
 from __future__ import annotations
@@ -51,28 +51,30 @@ TOKEN_FILE = CONFIG_DIR / "youtube-token.json"
 DEFAULT_LOG_FILE = CONFIG_DIR / "upload_video.log"
 
 # -----------------------------------------------------------------------------
-# REPO DATA (DEFAULT TAGS)
+# REPO DATA FILES
 # -----------------------------------------------------------------------------
 
-# Assumes:
-#   repo_root/
-#     scripts/upload_video.py
-#     data/youtube_default_tags.txt
-REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_TAGS_FILE = REPO_ROOT / "data" / "youtube_default_tags.txt"
-
-MAX_TAGS = 500
+REPO_DATA_DIRNAME = "data"
+DEFAULT_TAGS_FILENAME = "youtube_default_tags.txt"
+DESCRIPTION_TEMPLATE_FILENAME = "youtube_description_template.txt"
 
 # -----------------------------------------------------------------------------
 # CONSTANTS / DEFAULTS
 # -----------------------------------------------------------------------------
 
 SCOPES: list[str] = ["https://www.googleapis.com/auth/youtube.upload"]
+
 DEFAULT_MADE_FOR_KIDS: bool = False
+
+DEFAULT_DESCRIPTION_TEMPLATE = (
+    "An excerpt from Enlightened Teacher Rohan's Satsang interactions.\n"
+    "Recorded on {HUMAN_READABLE_DATE}."
+)
+
+MAX_TAG_ITEMS = 500
 
 
 def default_title_from_file(file_path: Path) -> str:
-    """Derive a human-readable title from a filename."""
     return file_path.stem.replace("_", " ").strip()
 
 
@@ -112,6 +114,7 @@ class VideoCategory(str, Enum):
     NONPROFITS_AND_ACTIVISM = "29"
 
 
+# 🔁 UPDATED DEFAULT
 DEFAULT_VIDEO_CATEGORY = VideoCategory.NONPROFITS_AND_ACTIVISM
 DEFAULT_PRIVACY_STATUS = PrivacyStatus.UNLISTED
 
@@ -159,120 +162,111 @@ def configure_logging(log_file: Path, verbose: bool) -> logging.Logger:
 
 
 # -----------------------------------------------------------------------------
-# TAGS
+# FILE TIME HELPERS
 # -----------------------------------------------------------------------------
 
 
-def _split_tag_line(line: str) -> list[str]:
-    """
-    One tag per line is preferred, but we also tolerate commas on a line.
-
-    - trims whitespace
-    - ignores empty results
-    """
-    parts = [p.strip() for p in line.split(",")]
-    return [p for p in parts if p]
-
-
-def read_default_tags(tags_file: Path) -> list[str]:
-    """
-    Reads default tags from a repo file.
-
-    Rules:
-    - one tag per line (preferred)
-    - whitespace trimmed
-    - empty lines skipped
-    - lines beginning with '#' are ignored (allow comments)
-    - commas within a line are tolerated (split into multiple tags)
-    """
-    if not tags_file.exists():
-        raise FileNotFoundError(
-            f"Default tags file not found: {tags_file}\n"
-            f"Expected it at: {tags_file}\n"
-            "Create it with one tag per line."
-        )
-
-    raw = tags_file.read_text(encoding="utf-8")
-    tags: list[str] = []
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        if s.startswith("#"):
-            continue
-        tags.extend(_split_tag_line(s))
-    return tags
-
-
-def creation_timestamp_tag(file_path: Path) -> str:
-    """
-    Returns a tag in the format: YYYY-MM-DD HHH (e.g. 2025-10-11 H08),
-    derived from the file's creation time where available.
-
-    Notes:
-    - macOS: uses st_birthtime (creation time)
-    - Linux: birth time is not always available; we fall back to mtime
-    """
+def file_creation_timestamp_local(file_path: Path) -> float:
     st = file_path.stat()
-
-    # macOS provides st_birthtime; many Linux filesystems do not.
-    birth_ts = getattr(st, "st_birthtime", None)
-    ts = float(birth_ts) if birth_ts is not None else float(st.st_mtime)
-
-    dt = datetime.fromtimestamp(ts)  # local timezone
-    return f"{dt:%Y-%m-%d} H{dt:%H}"
+    birthtime = getattr(st, "st_birthtime", None)
+    return float(birthtime if birthtime is not None else st.st_ctime)
 
 
-def parse_tags_cli(tags_csv: str) -> list[str]:
-    """
-    Parses CLI tags, tolerating:
-    - comma-separated
-    - newline-separated (if user passes a multi-line string)
-    """
-    if not tags_csv.strip():
-        return []
-
-    tags: list[str] = []
-    for line in tags_csv.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        tags.extend(_split_tag_line(s))
-    return tags
+def ordinal_suffix(n: int) -> str:
+    if 10 <= (n % 100) <= 13:
+        return "th"
+    return {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
 
 
-def dedupe_preserve_order(tags: Sequence[str]) -> list[str]:
+def human_readable_date_from_ts(ts_seconds: float) -> str:
+    dt = datetime.fromtimestamp(ts_seconds)
+    return f"{dt.strftime('%A')} {dt.day}{ordinal_suffix(dt.day)} {dt.strftime('%B')} {dt.year}"
+
+
+def creation_timestamp_tag(ts_seconds: float) -> str:
+    dt = datetime.fromtimestamp(ts_seconds)
+    return f"{dt.strftime('%Y-%m-%d')} H{dt.strftime('%H')}"
+
+
+# -----------------------------------------------------------------------------
+# REPO PATH HELPERS
+# -----------------------------------------------------------------------------
+
+
+def repo_root_from_this_file() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def repo_data_path(filename: str) -> Path:
+    return repo_root_from_this_file() / REPO_DATA_DIRNAME / filename
+
+
+def read_text_file_or_fail(path: Path, *, purpose: str) -> str:
+    if not path.exists():
+        raise FileNotFoundError(f"Missing required {purpose} file: {path}")
+    return path.read_text(encoding="utf-8")
+
+
+# -----------------------------------------------------------------------------
+# TAG HANDLING
+# -----------------------------------------------------------------------------
+
+
+def parse_tags_csv(csv: str) -> list[str]:
+    return [p.strip() for p in csv.split(",") if p.strip()]
+
+
+def read_default_tags_one_per_line(path: Path) -> list[str]:
+    raw = read_text_file_or_fail(path, purpose="default tags")
+    return [
+        line.strip()
+        for line in raw.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def dedupe_preserve_order(items: Sequence[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
-    for t in tags:
-        tt = t.strip()
-        if not tt:
-            continue
-        if tt in seen:
-            continue
-        seen.add(tt)
-        out.append(tt)
+    for x in items:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
     return out
 
 
-def build_final_tags(
-    *,
-    default_tags: Sequence[str],
-    timestamp_tag: str,
-    cli_tags: Sequence[str],
-) -> list[str]:
-    final = dedupe_preserve_order([*default_tags, timestamp_tag, *cli_tags])
+def build_final_tags(*, default_tags: Sequence[str], creation_tag: str, cli_tags: Sequence[str]) -> list[str]:
+    final = dedupe_preserve_order(
+        list(default_tags) + [creation_tag] + list(cli_tags)
+    )
 
-    if len(final) > MAX_TAGS:
-        over = len(final) - MAX_TAGS
+    if len(final) > MAX_TAG_ITEMS:
         raise ValueError(
-            "Too many tags.\n"
-            f"Total tags after combining defaults + timestamp + CLI tags: {len(final)}\n"
-            f"Maximum allowed: {MAX_TAGS}\n"
-            f"You must remove at least: {over} tag(s)."
+            f"Too many tags: {len(final)} (max {MAX_TAG_ITEMS}). "
+            f"Remove at least {len(final) - MAX_TAG_ITEMS} tag(s)."
         )
-
     return final
+
+
+# -----------------------------------------------------------------------------
+# DESCRIPTION
+# -----------------------------------------------------------------------------
+
+
+def build_final_description(
+    *,
+    user_description: Optional[str],
+    default_description: str,
+    template_body: str,
+    timestamps: Optional[str],
+) -> str:
+    parts = [
+        (user_description or default_description).strip(),
+        template_body.strip(),
+    ]
+    if timestamps and timestamps.strip():
+        parts.append(timestamps.strip())
+    return "\n\n".join(parts) + "\n"
 
 
 # -----------------------------------------------------------------------------
@@ -280,20 +274,13 @@ def build_final_tags(
 # -----------------------------------------------------------------------------
 
 
-def get_credentials(
-    paths: OAuthPaths,
-    scopes: Sequence[str],
-    logger: logging.Logger,
-) -> Credentials:
+def get_credentials(paths: OAuthPaths, scopes: Sequence[str], logger: logging.Logger) -> Credentials:
     if not paths.client_secrets_file.exists():
-        raise FileNotFoundError(
-            f"Missing OAuth client secrets file: {paths.client_secrets_file}"
-        )
+        raise FileNotFoundError(f"Missing OAuth client secrets file: {paths.client_secrets_file}")
 
     creds: Optional[Credentials] = None
 
     if paths.token_file.exists():
-        logger.debug("Loading OAuth token from %s", paths.token_file)
         creds = Credentials.from_authorized_user_file(str(paths.token_file), scopes)
 
     if not creds or not creds.valid:
@@ -302,22 +289,11 @@ def get_credentials(
             creds.refresh(Request())
         else:
             logger.info("Starting OAuth browser flow")
-            flow = InstalledAppFlow.from_client_secrets_file(
-                str(paths.client_secrets_file), scopes
-            )
+            flow = InstalledAppFlow.from_client_secrets_file(str(paths.client_secrets_file), scopes)
             creds = flow.run_local_server(port=0)
 
         paths.token_file.write_text(creds.to_json(), encoding="utf-8")
-
-        # 🔐 Secure the token immediately
-        try:
-            paths.token_file.chmod(0o600)
-            logger.debug("Set permissions 600 on %s", paths.token_file)
-        except PermissionError:
-            logger.warning(
-                "Could not chmod token file; please ensure it is not world-readable."
-            )
-
+        paths.token_file.chmod(0o600)
         logger.info("Saved OAuth token to %s", paths.token_file)
 
     return creds
@@ -363,7 +339,7 @@ def upload_video(
     }
 
     if dry_run:
-        logger.info("[DRY RUN] UPLOAD COMMAND DATA")
+        logger.info("[DRY RUN] UPLOAD DATA:")
         logger.info("[DRY RUN] file=%s", file_path)
         logger.info("[DRY RUN] title=%r", title)
         logger.info("[DRY RUN] category=%s", category.name)
@@ -371,7 +347,7 @@ def upload_video(
         logger.info("[DRY RUN] made_for_kids=%s", made_for_kids)
         logger.info("[DRY RUN] tags_count=%s", len(tags))
         logger.debug("[DRY RUN] tags=%s", list(tags))
-        logger.debug("[DRY RUN] request_body=%s", request_body)
+        logger.debug("[DRY RUN] description:\n%s", description)
         return None
 
     logger.info("Starting upload: %s", file_path)
@@ -396,11 +372,7 @@ def upload_video(
                 logger.info("Upload progress: %.0f%%", progress * 100)
 
     video_id = cast(str, response["id"])
-    logger.info(
-        "Upload complete in %.1fs (video id: %s)",
-        time.time() - start,
-        video_id,
-    )
+    logger.info("Upload complete in %.1fs (video id: %s)", time.time() - start, video_id)
     return video_id
 
 
@@ -410,31 +382,15 @@ def upload_video(
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Upload a video to YouTube using OAuth (Installed App flow).",
-    )
+    parser = argparse.ArgumentParser(description="Upload a video to YouTube using OAuth.")
 
-    parser.add_argument("--file", required=True, type=Path, help="Video file path")
-    parser.add_argument("--description", required=True, help="Video description")
-
-    parser.add_argument(
-        "--title",
-        help="Video title (default: derived from filename)",
-    )
-
-    parser.add_argument(
-        "--category",
-        choices=[c.name for c in VideoCategory],
-        default=DEFAULT_VIDEO_CATEGORY.name,
-    )
-
-    parser.add_argument(
-        "--privacy",
-        choices=[p.value for p in PrivacyStatus],
-        default=DEFAULT_PRIVACY_STATUS.value,
-    )
-
-    parser.add_argument("--tags", default="", help="Comma-separated tags (extra tags)")
+    parser.add_argument("--file", required=True, type=Path)
+    parser.add_argument("--description")
+    parser.add_argument("--timestamps")
+    parser.add_argument("--title")
+    parser.add_argument("--category", choices=[c.name for c in VideoCategory], default=DEFAULT_VIDEO_CATEGORY.name)
+    parser.add_argument("--privacy", choices=[p.value for p in PrivacyStatus], default=DEFAULT_PRIVACY_STATUS.value)
+    parser.add_argument("--tags", default="")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--verbose", action="store_true")
 
@@ -447,73 +403,53 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str]) -> int:
-    # Ensure config directory exists early
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-
     args = parse_args(argv)
 
-    logger = configure_logging(DEFAULT_LOG_FILE, verbose=args.verbose)
+    logger = configure_logging(DEFAULT_LOG_FILE, args.verbose)
 
-    title = args.title or default_title_from_file(args.file)
-    category = VideoCategory[args.category]
-    privacy = PrivacyStatus(args.privacy)
+    created_ts = file_creation_timestamp_local(args.file)
+    human_date = human_readable_date_from_ts(created_ts)
 
-    # Build tags:
-    # - defaults from repo file
-    # - creation timestamp tag (YYYY-MM-DD HHH)
-    # - CLI tags
-    try:
-        default_tags = read_default_tags(DEFAULT_TAGS_FILE)
-        ts_tag = creation_timestamp_tag(args.file)
-        cli_tags = parse_tags_cli(args.tags)
-
-        final_tags = build_final_tags(
-            default_tags=default_tags,
-            timestamp_tag=ts_tag,
-            cli_tags=cli_tags,
-        )
-
-        logger.info("Default tags file: %s", DEFAULT_TAGS_FILE)
-        logger.info("Default tags count: %s", len(default_tags))
-        logger.info("Timestamp tag: %s", ts_tag)
-        logger.info("CLI tags count: %s", len(cli_tags))
-        logger.info("Final tags count: %s (max %s)", len(final_tags), MAX_TAGS)
-
-    except Exception as e:
-        logger.error("Tag preparation failed: %s", e)
-        return 1
-
-    paths = OAuthPaths(
-        client_secrets_file=CLIENT_SECRETS_FILE,
-        token_file=TOKEN_FILE,
+    template_body = read_text_file_or_fail(
+        repo_data_path(DESCRIPTION_TEMPLATE_FILENAME),
+        purpose="description template",
     )
 
-    try:
-        creds = get_credentials(paths, SCOPES, logger)
-        youtube = build_youtube_client(creds)
+    final_description = build_final_description(
+        user_description=args.description,
+        default_description=DEFAULT_DESCRIPTION_TEMPLATE.format(HUMAN_READABLE_DATE=human_date),
+        template_body=template_body,
+        timestamps=args.timestamps,
+    )
 
-        upload_video(
-            youtube,
-            args.file,
-            title=title,
-            description=args.description,
-            category=category,
-            tags=final_tags,
-            privacy_status=privacy,
-            made_for_kids=DEFAULT_MADE_FOR_KIDS,
-            dry_run=args.dry_run,
-            logger=logger,
-        )
+    final_tags = build_final_tags(
+        default_tags=read_default_tags_one_per_line(repo_data_path(DEFAULT_TAGS_FILENAME)),
+        creation_tag=creation_timestamp_tag(created_ts),
+        cli_tags=parse_tags_csv(args.tags),
+    )
 
-        logger.info("Done.")
-        return 0
+    creds = get_credentials(
+        OAuthPaths(CLIENT_SECRETS_FILE, TOKEN_FILE),
+        SCOPES,
+        logger,
+    )
 
-    except HttpError:
-        logger.exception("YouTube API error")
-        return 2
-    except Exception:
-        logger.exception("Upload failed")
-        return 1
+    upload_video(
+        build_youtube_client(creds),
+        args.file,
+        title=args.title or default_title_from_file(args.file),
+        description=final_description,
+        category=VideoCategory[args.category],
+        tags=final_tags,
+        privacy_status=PrivacyStatus(args.privacy),
+        made_for_kids=DEFAULT_MADE_FOR_KIDS,
+        dry_run=args.dry_run,
+        logger=logger,
+    )
+
+    logger.info("Done.")
+    return 0
 
 
 if __name__ == "__main__":
