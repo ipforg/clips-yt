@@ -1,56 +1,57 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
+
+# NOTE:
+# - Intentionally NOT using: set -Eeuo pipefail
+# - We still fail fast on normal command errors with `set -e`,
+#   but we avoid -u and pipefail to keep behavior less “brittle”.
+
+set -e
+
+# Require bash (arrays + [[ ]] are used)
+if [[ -z "${BASH_VERSION:-}" ]]; then
+  echo "ERR: This script must be run with bash (not sh/zsh)." >&2
+  exit 2
+fi
 
 # ============================================================
 # slice_clips.sh
 # ============================================================
 # Slice clip segments from a source video using ffmpeg.
 #
-# USAGE (new, more ergonomic):
-#   A) Stamp-first (recommended for your workflow):
+# USAGE:
+#   A) Stamp-first (recommended):
 #        slice_clips.sh [--dry-run] [--overwrite] [--source-dir DIR] --stamp "YYYY-MM-DD HHH" [--clips FILE]
 #
-#      - Finds the *raw* source video for the stamp in --source-dir (or cwd if omitted)
-#      - Finds the NDJSON for the stamp in --source-dir (unless --clips is provided)
-#
 #   B) Video-first:
-#        slice_clips.sh [--dry-run] [--overwrite] [--source-dir DIR] [--clips FILE] <source_video>
+#        slice_clips.sh [--dry-run] [--overwrite] [--source-dir DIR] [--clips FILE] [--stamp "YYYY-MM-DD HHH"] <source_video>
 #
-#      - Determines stamp in this order:
-#          1) --stamp (if provided)
-#          2) parse from filename prefix "YYYY-MM-DD HHH" (if present)
-#          3) file creation time via file-created-stamp.sh (fallback)
-#      - NDJSON discovery uses --source-dir if provided, else the source video's directory
+# Discovery notes:
+#   - In stamp-first mode, source video is auto-discovered in the discovery dir:
+#       "<STAMP>*.mp4" excluding outputs that contain " {"
+#   - NDJSON is auto-discovered in the discovery dir:
+#       "<STAMP>*.ndjson" (must match exactly one)
 #
-# INPUT (NDJSON):
-#   One JSON object per line, required keys:
-#     clip_id  (string)
-#     start    (HH:MM:SS)
-#     end      (HH:MM:SS)
-#   Optional:
-#     summary  (string)
-#
-# OUTPUT DIRECTORY:
-#   Clips are written into the SAME DIRECTORY as the source video.
-#
-# OUTPUT FILE NAMES:
-#   "YYYY-MM-DD HHH {clip_id} <filename_hint>.mp4"
+# Output:
+#   - Output clips are written to the SAME DIRECTORY as the source video.
+#   - Output filename:
+#       "YYYY-MM-DD HHH {clip_id} <source_video_filename_without_ext>.mp4"
 #
 # Dry-run precedence:
 #   1) SLICE_CLIPS_DRY_RUN env var (or loaded from .env)
 #   2) --dry-run flag
-#   3) default: execute ffmpeg
-#
 # Overwrite precedence:
 #   1) SLICE_CLIPS_OVERWRITE env var (or loaded from .env)
 #   2) --overwrite flag
-#   3) default: skip if output exists
+#
+# Important fix:
+#   - We execute ffmpeg directly (not via an array command expansion) to avoid
+#     rare shell/word-splitting edge cases that can yield “anner: command not found”.
 # ============================================================
 
 TARGET_FPS=25
 
 # ----------------------------
-# Minimal .env loader (must run BEFORE logging redirection)
+# Minimal .env loader (always from THIS script directory)
 # ----------------------------
 load_dotenv_if_present() {
   local script_dir env_file
@@ -61,8 +62,10 @@ load_dotenv_if_present() {
   [[ -f "$env_file" ]] || return 0
 
   while IFS= read -r line || [[ -n "$line" ]]; do
+    # trim
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
+
     [[ -z "$line" ]] && continue
     [[ "${line:0:1}" == "#" ]] && continue
     [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
@@ -70,6 +73,7 @@ load_dotenv_if_present() {
     local key="${line%%=*}"
     local val="${line#*=}"
 
+    # strip simple surrounding quotes
     val="${val%\"}"; val="${val#\"}"
     val="${val%\'}"; val="${val#\'}"
 
@@ -80,29 +84,27 @@ load_dotenv_if_present() {
 load_dotenv_if_present
 
 # ----------------------------
-# Global logging redirection (ALL output → console + log)
+# Logging redirection (ALL output → console + log)
 # ----------------------------
 LOG_FILE="${SLICE_CLIPS_LOG_FILE:-slice_clips.log}"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
-# ----------------------------
-# Logging helpers
-# ----------------------------
-ts() { date +'%F %T'; }
-log() { printf '[%s] %s\n' "$(ts)" "$*"; }
+ts()   { date +'%F %T'; }
+log()  { printf '[%s] %s\n' "$(ts)" "$*"; }
 step() { printf '\n[%s] %s\n' "$(ts)" "$*"; }
-ok() { printf '[%s] OK: %s\n' "$(ts)" "$*"; }
+ok()   { printf '[%s] OK: %s\n' "$(ts)" "$*"; }
 warn() { printf '[%s] WARN: %s\n' "$(ts)" "$*"; }
-die() { printf '[%s] ERR: %s\n' "$(ts)" "$*"; exit 1; }
+die()  { printf '[%s] ERR: %s\n' "$(ts)" "$*"; exit 1; }
 
-on_err() {
+# Best-effort error banner (without ERR trap + set -E)
+on_exit() {
   local code=$?
-  local line=$1
-  printf '\n[%s] ERR: Unexpected failure (exit %s) at line %s\n' "$(ts)" "$code" "$line"
-  printf '[%s] ERR: Log file: %s\n' "$(ts)" "$LOG_FILE"
-  exit "$code"
+  if [[ $code -ne 0 ]]; then
+    printf '\n[%s] ERR: Script exited with code %s\n' "$(ts)" "$code"
+    printf '[%s] ERR: Log file: %s\n' "$(ts)" "$LOG_FILE"
+  fi
 }
-trap 'on_err $LINENO' ERR
+trap on_exit EXIT
 
 usage() {
   cat <<'EOF'
@@ -124,8 +126,8 @@ Flags:
 
   --source-dir DIR
     Directory used for discovery (raw source video + NDJSON).
-    - In stamp-first mode: REQUIRED (unless you want to use current directory).
-    - In video-first mode: overrides where we search for NDJSON (source video directory is still used for output).
+    - In stamp-first mode: uses this directory to find "<STAMP>*.mp4" and "<STAMP>*.ndjson"
+    - In video-first mode: overrides where we search for NDJSON
 
   --stamp "YYYY-MM-DD HHH"
     Stamp to use for discovery + output filename prefix.
@@ -142,13 +144,12 @@ Source video auto-discovery (stamp-first mode):
   Finds exactly one raw mp4 matching:
     "<STAMP>*.mp4"
   EXCLUDING clip outputs that contain " {" in the filename.
-
-Output filenames:
-  "YYYY-MM-DD HHH {clip_id} <source_video_filename_without_ext>.mp4"
 EOF
 }
 
-need_cmd() { command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"; }
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
 
 normalize_bool() {
   local val
@@ -207,7 +208,6 @@ resolve_stampper() {
   return 1
 }
 
-# Extract "YYYY-MM-DD HHH" from filename prefix if present.
 stamp_from_filename_prefix() {
   local p="$1"
   local b
@@ -219,7 +219,6 @@ stamp_from_filename_prefix() {
   return 1
 }
 
-# Find exactly one "${stamp}*.ndjson" in $dir
 auto_find_ndjson_for_stamp() {
   local dir=$1
   local stamp=$2
@@ -227,9 +226,7 @@ auto_find_ndjson_for_stamp() {
   local matches=()
   while IFS= read -r -d '' f; do
     matches+=("$f")
-  done < <(
-    find "$dir" -maxdepth 1 -type f -name "${stamp}*.ndjson" -print0
-  )
+  done < <(find "$dir" -maxdepth 1 -type f -name "${stamp}*.ndjson" -print0)
 
   if ((${#matches[@]} == 1)); then
     printf '%s\n' "${matches[0]}"
@@ -247,23 +244,20 @@ auto_find_ndjson_for_stamp() {
   die "Ambiguous NDJSON selection (use --clips FILE to choose one)"
 }
 
-# Find exactly one raw source mp4 matching "${stamp}*.mp4" excluding clip outputs containing " {"
 auto_find_source_video_for_stamp() {
   local dir=$1
   local stamp=$2
 
   local matches=()
   while IFS= read -r -d '' f; do
-    # Exclude clip outputs like: "STAMP {clip_01} ... .mp4"
     local base
     base="$(basename -- "$f")"
+    # Exclude clip outputs like: "STAMP {clip_01} ... .mp4"
     if [[ "$base" == *" {"* ]]; then
       continue
     fi
     matches+=("$f")
-  done < <(
-    find "$dir" -maxdepth 1 -type f -name "${stamp}*.mp4" -print0
-  )
+  done < <(find "$dir" -maxdepth 1 -type f -name "${stamp}*.mp4" -print0)
 
   if ((${#matches[@]} == 1)); then
     printf '%s\n' "${matches[0]}"
@@ -281,6 +275,10 @@ auto_find_source_video_for_stamp() {
   die "Ambiguous source video selection (rename files or pass the source_video path explicitly)"
 }
 
+# Prefer explicit binary if you ever need it:
+#   SLICE_CLIPS_FFMPEG=/opt/homebrew/bin/ffmpeg
+FFMPEG_BIN="${SLICE_CLIPS_FFMPEG:-ffmpeg}"
+
 # ----------------------------
 # Header
 # ----------------------------
@@ -288,6 +286,7 @@ log "============================================================"
 log "slice_clips.sh started"
 log "log file   : $LOG_FILE"
 log "target fps : $TARGET_FPS"
+log "ffmpeg     : $FFMPEG_BIN"
 log "============================================================"
 
 # ============================================================
@@ -335,7 +334,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Remaining positional args (0 or 1 supported)
 if [[ $# -gt 1 ]]; then
   usage
   exit 2
@@ -344,13 +342,12 @@ if [[ $# -eq 1 ]]; then
   SOURCE_VIDEO="$1"
 fi
 
-# Validate stamp if provided
 if [[ -n "$EXPLICIT_STAMP" ]]; then
   stamp_is_valid "$EXPLICIT_STAMP" || die "Invalid --stamp '$EXPLICIT_STAMP' (expected: YYYY-MM-DD HHH)"
 fi
 
 # ============================================================
-# 2/7 Resolve modes (dry-run + overwrite)
+# 2/7 Resolve modes
 # ============================================================
 step "2/7 Resolve modes"
 
@@ -384,11 +381,11 @@ step "3/7 Pre-flight checks"
 need_cmd jq
 ok "Found dependency: jq"
 
-need_cmd ffmpeg
-ok "Found dependency: ffmpeg (required)"
-
 need_cmd find
 ok "Found dependency: find"
+
+need_cmd "$FFMPEG_BIN"
+ok "Found dependency: $FFMPEG_BIN"
 
 # Determine discovery directory
 DISCOVERY_DIR=""
@@ -402,9 +399,7 @@ else
 fi
 ok "Discovery dir: $DISCOVERY_DIR"
 
-# Resolve source video:
-# - If positional <source_video> provided: use it
-# - Else: require --stamp and auto-discover the raw mp4 in discovery dir
+# Resolve source video
 if [[ -n "$SOURCE_VIDEO" ]]; then
   [[ -f "$SOURCE_VIDEO" ]] || die "Source video not found: $SOURCE_VIDEO"
   ok "Source video (explicit): $SOURCE_VIDEO"
@@ -414,17 +409,13 @@ else
   ok "Source video (auto): $SOURCE_VIDEO"
 fi
 
-# Output directory is always the source video's directory
+# Output dir is source video dir
 INPUT_DIR="$(
   CDPATH= cd -- "$(dirname -- "$SOURCE_VIDEO")" && pwd
 )"
 ok "Output dir (source video dir): $INPUT_DIR"
 
-# Resolve stamp:
-# precedence:
-#   1) --stamp
-#   2) filename prefix
-#   3) creation time stampper
+# Resolve stamp
 STAMP=""
 if [[ -n "$EXPLICIT_STAMP" ]]; then
   STAMP="$EXPLICIT_STAMP"
@@ -440,9 +431,7 @@ else
   fi
 fi
 
-# Determine NDJSON path:
-# - If --clips: use it
-# - Else: search "<STAMP>*.ndjson" in discovery directory (NOT necessarily input_dir)
+# Determine NDJSON path
 if [[ -n "$EXPLICIT_CLIPS" ]]; then
   NDJSON_PATH="$EXPLICIT_CLIPS"
   ok "Clips NDJSON (explicit): $NDJSON_PATH"
@@ -490,6 +479,7 @@ failed=0
 while IFS= read -r clip_json || [[ -n "$clip_json" ]]; do
   line_no=$((line_no + 1))
 
+  # skip blank/whitespace-only lines
   if [[ -z "${clip_json//[[:space:]]/}" ]]; then
     continue
   fi
@@ -519,20 +509,7 @@ while IFS= read -r clip_json || [[ -n "$clip_json" ]]; do
   [[ -n "$summary" ]] && log "  summary: (present)"
   log "  slice: $start → $end"
 
-  cmd=(
-    ffmpeg -hide_banner -y -nostdin
-    -ss "$start" -to "$end" -i "$SOURCE_VIDEO"
-    -map 0:v:0 -map 0:a?
-    -r "$TARGET_FPS"
-    -c:v libx264
-    -pix_fmt yuv420p
-    -profile:v main
-    -movflags +faststart
-    -c:a copy
-    "$out_file"
-  )
-
-  log "CMD: ${cmd[*]}"
+  log "CMD: $FFMPEG_BIN -hide_banner -y -nostdin -ss \"$start\" -to \"$end\" -i \"$SOURCE_VIDEO\" ..."
 
   if [[ "$DRY_RUN" == "true" ]]; then
     ok "Dry-run: not executing ffmpeg"
@@ -540,7 +517,17 @@ while IFS= read -r clip_json || [[ -n "$clip_json" ]]; do
     continue
   fi
 
-  if "${cmd[@]}"; then
+  if "$FFMPEG_BIN" -hide_banner -y -nostdin \
+      -ss "$start" -to "$end" -i "$SOURCE_VIDEO" \
+      -map 0:v:0 -map 0:a? \
+      -r "$TARGET_FPS" \
+      -c:v libx264 \
+      -pix_fmt yuv420p \
+      -profile:v main \
+      -movflags +faststart \
+      -c:a copy \
+      "$out_file"
+  then
     ok "Wrote: $out_file"
     succeeded=$((succeeded + 1))
   else
