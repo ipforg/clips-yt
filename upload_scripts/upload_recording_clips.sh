@@ -1,44 +1,39 @@
 #!/usr/bin/env bash
-set -euo pipefail
-IFS=$'\n\t'
 
 prog=${0##*/}
 
 # ============================================================
 # upload_recording_clips.sh
 # ============================================================
-# Upload ALL clip files for a given recording stamp, then move
-# the related recording files to "In Process".
+# Upload ALL clip files for a recording, then move related files to "In Process".
 #
-# Required positional:
-#   "YYYY-MM-DD HHH"
+# You can call it with EITHER:
+#   A) A raw recording file path (recommended):
+#        upload_recording_clips.sh [flags...] /path/to/raw_recording.mp4
+#
+#   B) An explicit stamp:
+#        upload_recording_clips.sh [flags...] --stamp "YYYY-MM-DD HHH"
+#
+# Stamp resolution precedence:
+#   1) --stamp "YYYY-MM-DD HHH"
+#   2) raw recording filename prefix "YYYY-MM-DD HHH"
+#   3) raw recording creation time via file-created-stamp.sh
 #
 # Clip discovery:
 #   Finds files in SOURCE_DIR matching:
-#     "YYYY-MM-DD HHH {clip_*}*.mp4"
-#   (This intentionally does NOT match the original raw recording.)
+#     "<STAMP> {<anything>}*.mp4"
+#   (This intentionally avoids uploading the raw recording, which typically has no " { ... }" id.)
 #
-# Config precedence for SOURCE_DIR:
-#   1) --source-dir flag
+# SOURCE_DIR precedence:
+#   1) --source-dir DIR
 #   2) .env file (next to this script)
-#   3) IPF_RECORDINGS_SOURCE_DIR (preferred)
-#   4) SOURCE_DIR (legacy)
+#   3) IPF_RECORDINGS_DIR env var (recommended)
+#   4) SOURCE_DIR env var (fallback / legacy)
+#   5) directory of the raw recording (if you passed a raw recording file)
 #
-# Flags (mirrors upload_video.py):
-#   --description TEXT
-#   --timestamps  TEXT
-#   --title       TEXT
-#   --category    <VideoCategory name>
-#   --privacy     public|unlisted|private
-#   --tags        "comma,separated,tags"
-#   --dry-run
-#   --verbose
-#
-# Cleaner terminal output:
-#   - Default (no --verbose): only prints a few summary lines per clip.
-#     Child script output is captured to:
-#       ~/.config/ipf-scripts/upload_recording_clips.log
-#   - With --verbose: streams child output to the terminal and includes timestamps.
+# Dry-run UX:
+#   --dry-run ALWAYS prints what would happen (commands + file list),
+#   even if you do NOT pass --verbose.
 # ============================================================
 
 # ----------------------------
@@ -56,7 +51,7 @@ UPLOADER_PY="$REPO_ROOT/upload_scripts/upload_video.py"
 MOVER_SH="$REPO_ROOT/upload_scripts/move-recording-files-to-in-process.sh"
 
 # ----------------------------
-# Minimal .env loader (same dir as script)
+# Minimal .env loader (same dir as script) — respected regardless of CWD
 # ----------------------------
 ENV_FILE="$SCRIPT_DIR/.env"
 if [[ -f "$ENV_FILE" ]]; then
@@ -69,8 +64,8 @@ fi
 # ----------------------------
 # Defaults
 # ----------------------------
-# Prefer namespaced var; keep legacy SOURCE_DIR as fallback.
-SOURCE_DIR="${IPF_RECORDINGS_SOURCE_DIR:-${SOURCE_DIR:-}}"
+# Prefer a non-generic env var name to avoid collisions
+SOURCE_DIR="${IPF_RECORDINGS_DIR:-${SOURCE_DIR:-}}"
 
 DRY_RUN=0
 VERBOSE=0
@@ -82,8 +77,8 @@ CATEGORY=""
 PRIVACY=""
 TAGS=""
 
-# (Accepted for compatibility / future use; not used for discovery today)
-EXPLICIT_CLIPS_FILE=""
+EXPLICIT_STAMP=""
+RAW_RECORDING=""
 
 # Wrapper log (used when NOT streaming child output)
 CONFIG_DIR="$HOME/.config/ipf-scripts"
@@ -102,6 +97,42 @@ stamp_is_valid() {
   [[ $stamp =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]H[0-9]{2}$ ]]
 }
 
+# Extract "YYYY-MM-DD HHH" from filename prefix if present.
+stamp_from_filename_prefix() {
+  local p=$1
+  local b
+  b="$(basename -- "$p")"
+  if [[ "$b" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]H[0-9]{2}) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+resolve_stampper() {
+  local stampper
+
+  stampper="$SCRIPT_DIR/file-created-stamp.sh"
+  if [[ -x "$stampper" ]]; then
+    printf '%s\n' "$stampper"
+    return 0
+  fi
+
+  if command -v file-created-stamp.sh >/dev/null 2>&1; then
+    command -v file-created-stamp.sh
+    return 0
+  fi
+
+  return 1
+}
+
+stamp_from_creation_time() {
+  local file=$1
+  local stampper
+  stampper="$(resolve_stampper)" || return 1
+  "$stampper" "$file"
+}
+
 # Print a shell-escaped command (single line).
 print_cmd() {
   local -a cmd=("$@")
@@ -113,7 +144,9 @@ print_cmd() {
   printf '%s\n' "$out"
 }
 
-# Minimal output by default; verbose includes timestamps + extra detail.
+# Logging:
+# - default: concise lines
+# - verbose: timestamps + extra detail
 log() {
   if (( VERBOSE )); then
     printf '[%s] %s\n' "$(date +'%F %T')" "$*"
@@ -123,10 +156,7 @@ log() {
 }
 vlog() { (( VERBOSE )) && log "$@"; }
 
-# Run a command.
-# - dry-run: prints the command once (cleanly)
-# - verbose: streams output to terminal
-# - default: captures stdout/stderr to $LOG_FILE for cleaner terminal output
+# Always show the command in dry-run (even without --verbose).
 run_child() {
   local -a cmd=("$@")
 
@@ -140,7 +170,7 @@ run_child() {
     return $?
   fi
 
-  mkdir -p "$CONFIG_DIR"
+  mkdir -p "$CONFIG_DIR" >/dev/null 2>&1 || true
   {
     echo "------------------------------------------------------------"
     echo "$(date +'%F %T') | RUN: $(print_cmd "${cmd[@]}")"
@@ -149,7 +179,8 @@ run_child() {
   "${cmd[@]}" >>"$LOG_FILE" 2>&1
 }
 
-# Find clip files for stamp (sorted)
+# Find clip files for stamp (sorted).
+# We only match files that contain " {" to avoid uploading the raw recording.
 find_clip_files() {
   local dir=$1
   local stamp=$2
@@ -158,17 +189,8 @@ find_clip_files() {
   while IFS= read -r -d '' f; do
     clips+=("$f")
   done < <(
-    find "$dir" -maxdepth 1 -type f -name "${stamp} {clip_*}*.mp4" -print0
+    find "$dir" -maxdepth 1 -type f -name "${stamp} {*}*.mp4" -print0 2>/dev/null
   )
-
-  # Fallback: accept any brace clip id (not just clip_*)
-  if ((${#clips[@]} == 0)); then
-    while IFS= read -r -d '' f; do
-      clips+=("$f")
-    done < <(
-      find "$dir" -maxdepth 1 -type f -name "${stamp} {*}*.mp4" -print0
-    )
-  fi
 
   ((${#clips[@]} > 0)) || return 1
 
@@ -181,34 +203,35 @@ find_clip_files() {
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  upload_recording_clips.sh [upload_video flags...] [--source-dir DIR] [--clips FILE] "YYYY-MM-DD HHH"
+  # Preferred: pass the RAW recording file, stamp inferred automatically
+  upload_recording_clips.sh [upload_video flags...] [--source-dir DIR] [--stamp "YYYY-MM-DD HHH"] <raw_recording.mp4>
 
-Uploads all clip .mp4 files for the given stamp (does NOT upload the raw recording),
-then moves matching recording files to "In Process".
+  # Or: pass just a stamp (clip discovery happens in --source-dir / env dir)
+  upload_recording_clips.sh [upload_video flags...] [--source-dir DIR] --stamp "YYYY-MM-DD HHH"
 
-Flags (same as upload_video.py):
-  --description TEXT     Custom first paragraph
-  --timestamps  TEXT     Optional timestamps block appended to description
-  --title       TEXT     Video title (default derived from filename by uploader)
-  --category    NAME     One of uploader VideoCategory enum names
-  --privacy     VALUE    public|unlisted|private
-  --tags        CSV      Comma-separated tags (added to defaults)
-  --dry-run              Print planned actions without doing uploads or moves
-  --verbose              Verbose logging (also forwards --verbose to uploader)
+Upload flags (forwarded to upload_video.py):
+  --description TEXT
+  --timestamps  TEXT
+  --title       TEXT
+  --category    <VideoCategory enum name>
+  --privacy     public|unlisted|private
+  --tags        "comma,separated,tags"
+  --dry-run
+  --verbose
 
-Bulk-specific flags:
-  --source-dir DIR       Override recordings folder
-  --clips FILE           Accepted for compatibility (currently NOT used for discovery)
+Bulk flags:
+  --source-dir DIR       Directory containing clips (and typically your raw recording)
+  --stamp "YYYY-MM-DD HHH"
+                         Use a specific stamp (overrides inference)
 
-SOURCE DIR precedence:
-  1) --source-dir
-  2) .env (next to this script)
-  3) IPF_RECORDINGS_SOURCE_DIR (preferred)
-  4) SOURCE_DIR (legacy)
+Stamp inference (when raw recording is provided and --stamp omitted):
+  1) filename prefix "YYYY-MM-DD HHH"
+  2) file creation time (file-created-stamp.sh)
 
-Examples:
-  upload_recording_clips.sh --dry-run --source-dir ../mock_data "2026-01-31 H14"
-  upload_recording_clips.sh --privacy public --tags "shorts,ipf" "2026-01-31 H14"
+Dry-run UX:
+  --dry-run prints planned actions even without --verbose.
+  Without --verbose, real runs capture uploader output to:
+    ~/.config/ipf-scripts/upload_recording_clips.log
 EOF
 }
 
@@ -226,10 +249,10 @@ while (($#)); do
       shift
       ;;
 
-    --clips)
+    --stamp)
       shift
-      [[ $# -gt 0 ]] || die "--clips requires a value"
-      EXPLICIT_CLIPS_FILE="$1"
+      [[ $# -gt 0 ]] || die "--stamp requires a value"
+      EXPLICIT_STAMP="$1"
       shift
       ;;
 
@@ -307,27 +330,68 @@ while (($#)); do
   esac
 done
 
-if ((${#args[@]} != 1)); then
+if ((${#args[@]} > 1)); then
   usage
-  exit 2
+  die "expected at most one positional argument: <raw_recording.mp4>"
 fi
 
-STAMP="${args[0]}"
-stamp_is_valid "$STAMP" || die "invalid stamp '$STAMP' (expected: YYYY-MM-DD HHH)"
+if ((${#args[@]} == 1)); then
+  RAW_RECORDING="${args[0]}"
+fi
 
-[[ -n "${SOURCE_DIR:-}" ]] || die "SOURCE_DIR is not set (use --source-dir, or set IPF_RECORDINGS_SOURCE_DIR, or set it in $ENV_FILE)"
-[[ -d "$SOURCE_DIR" ]] || die "SOURCE_DIR does not exist: $SOURCE_DIR"
+# Validate stamp if explicitly provided
+if [[ -n "$EXPLICIT_STAMP" ]]; then
+  stamp_is_valid "$EXPLICIT_STAMP" || die "invalid --stamp '$EXPLICIT_STAMP' (expected: YYYY-MM-DD HHH)"
+fi
 
+# Basic checks on sibling scripts
 need_file "$UPLOADER_PY"
 need_exe "$MOVER_SH"
 
-vlog "STAMP      : $STAMP"
-vlog "SOURCE_DIR : $SOURCE_DIR"
-vlog "DRY_RUN    : $DRY_RUN"
-vlog "VERBOSE    : $VERBOSE"
+# ============================================================
+# Resolve STAMP + SOURCE_DIR
+# ============================================================
+STAMP=""
 
-if [[ -n "$EXPLICIT_CLIPS_FILE" ]]; then
-  vlog "NOTE: --clips provided (currently not used for discovery): $EXPLICIT_CLIPS_FILE"
+if [[ -n "$EXPLICIT_STAMP" ]]; then
+  STAMP="$EXPLICIT_STAMP"
+else
+  if [[ -n "$RAW_RECORDING" ]]; then
+    [[ -f "$RAW_RECORDING" ]] || die "raw recording not found: $RAW_RECORDING"
+
+    # 1) From filename prefix
+    if STAMP="$(stamp_from_filename_prefix "$RAW_RECORDING")"; then
+      :
+    else
+      # 2) From creation time
+      STAMP="$(stamp_from_creation_time "$RAW_RECORDING")" \
+        || die "could not infer stamp (need file-created-stamp.sh). Provide --stamp \"YYYY-MM-DD HHH\" or rename file with a stamp prefix."
+    fi
+  else
+    usage
+    die "missing input: provide <raw_recording.mp4> OR use --stamp \"YYYY-MM-DD HHH\""
+  fi
+fi
+
+# Resolve SOURCE_DIR if still empty:
+# - if raw recording provided: default to its directory
+if [[ -z "${SOURCE_DIR:-}" && -n "$RAW_RECORDING" ]]; then
+  SOURCE_DIR="$(cd -- "$(dirname -- "$RAW_RECORDING")" && pwd)"
+fi
+
+[[ -n "${SOURCE_DIR:-}" ]] || die "SOURCE_DIR is not set (use --source-dir, .env, IPF_RECORDINGS_DIR, or pass a raw recording file)"
+[[ -d "$SOURCE_DIR" ]] || die "SOURCE_DIR does not exist: $SOURCE_DIR"
+
+# Canonicalize
+SOURCE_DIR="$(cd -- "$SOURCE_DIR" && pwd)"
+
+vlog "STAMP        : $STAMP"
+vlog "SOURCE_DIR   : $SOURCE_DIR"
+vlog "RAW_RECORDING: ${RAW_RECORDING:-<none>}"
+vlog "DRY_RUN      : $DRY_RUN"
+vlog "VERBOSE      : $VERBOSE"
+if (( ! VERBOSE )) && (( ! DRY_RUN )); then
+  vlog "LOG_FILE     : $LOG_FILE"
 fi
 
 # ============================================================
@@ -340,7 +404,12 @@ done < <(find_clip_files "$SOURCE_DIR" "$STAMP" || true)
 
 ((${#clip_files[@]} > 0)) || die "no clip files found for stamp '$STAMP' in: $SOURCE_DIR"
 
-log "Found ${#clip_files[@]} clip(s)."
+log "Found ${#clip_files[@]} clip(s) for stamp: $STAMP"
+if (( DRY_RUN )); then
+  for f in "${clip_files[@]}"; do
+    echo "[DRY-RUN] would upload: $(basename -- "$f")"
+  done
+fi
 
 # ============================================================
 # Build uploader args
@@ -355,7 +424,9 @@ forward=()
 (( DRY_RUN )) && forward+=(--dry-run)
 (( VERBOSE )) && forward+=(--verbose)
 
-vlog "FORWARD    : $(print_cmd "${forward[@]}")"
+if (( DRY_RUN )); then
+  echo "[DRY-RUN] uploader forward flags: $(print_cmd "${forward[@]}")"
+fi
 
 # ============================================================
 # Upload clips
@@ -365,10 +436,10 @@ total=${#clip_files[@]}
 for f in "${clip_files[@]}"; do
   i=$((i + 1))
   base="$(basename -- "$f")"
-  log "Upload ${i}/${total}: $base"
 
+  log "Upload ${i}/${total}: $base"
   run_child "$PYTHON" "$UPLOADER_PY" --file "$f" "${forward[@]}" \
-    || die "upload failed for: $base (see $LOG_FILE for details)"
+    || die "upload failed for: $base (see ${LOG_FILE} for details)"
 done
 
 log "Uploads complete → moving recording files to In Process…"
@@ -378,6 +449,6 @@ move_args=()
 move_args+=(--source-dir "$SOURCE_DIR" "$STAMP")
 
 run_child "$MOVER_SH" "${move_args[@]}" \
-  || die "move script failed (see $LOG_FILE for details)"
+  || die "move script failed (see ${LOG_FILE} for details)"
 
 log "DONE"
