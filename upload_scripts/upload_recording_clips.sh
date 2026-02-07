@@ -21,7 +21,8 @@ prog=${0##*/}
 # Config precedence for SOURCE_DIR:
 #   1) --source-dir flag
 #   2) .env file (next to this script)
-#   3) SOURCE_DIR env var
+#   3) IPF_RECORDINGS_SOURCE_DIR (preferred)
+#   4) SOURCE_DIR (legacy)
 #
 # Flags (mirrors upload_video.py):
 #   --description TEXT
@@ -68,7 +69,9 @@ fi
 # ----------------------------
 # Defaults
 # ----------------------------
-SOURCE_DIR="${SOURCE_DIR:-}"
+# Prefer namespaced var; keep legacy SOURCE_DIR as fallback.
+SOURCE_DIR="${IPF_RECORDINGS_SOURCE_DIR:-${SOURCE_DIR:-}}"
+
 DRY_RUN=0
 VERBOSE=0
 
@@ -194,13 +197,14 @@ Flags (same as upload_video.py):
   --verbose              Verbose logging (also forwards --verbose to uploader)
 
 Bulk-specific flags:
-  --source-dir DIR       Override SOURCE_DIR (recordings folder)
+  --source-dir DIR       Override recordings folder
   --clips FILE           Accepted for compatibility (currently NOT used for discovery)
 
-Cleaner logs:
-  - Default: only summary lines; child output captured to:
-      ~/.config/ipf-scripts/upload_recording_clips.log
-  - Use --verbose to stream all child output to the terminal.
+SOURCE DIR precedence:
+  1) --source-dir
+  2) .env (next to this script)
+  3) IPF_RECORDINGS_SOURCE_DIR (preferred)
+  4) SOURCE_DIR (legacy)
 
 Examples:
   upload_recording_clips.sh --dry-run --source-dir ../mock_data "2026-01-31 H14"
@@ -311,7 +315,7 @@ fi
 STAMP="${args[0]}"
 stamp_is_valid "$STAMP" || die "invalid stamp '$STAMP' (expected: YYYY-MM-DD HHH)"
 
-[[ -n "${SOURCE_DIR:-}" ]] || die "SOURCE_DIR is not set (use --source-dir or .env or env var SOURCE_DIR)"
+[[ -n "${SOURCE_DIR:-}" ]] || die "SOURCE_DIR is not set (use --source-dir, or set IPF_RECORDINGS_SOURCE_DIR, or set it in $ENV_FILE)"
 [[ -d "$SOURCE_DIR" ]] || die "SOURCE_DIR does not exist: $SOURCE_DIR"
 
 need_file "$UPLOADER_PY"
