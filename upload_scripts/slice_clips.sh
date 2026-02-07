@@ -6,8 +6,21 @@ set -Eeuo pipefail
 # ============================================================
 # Slice clip segments from a source video using ffmpeg.
 #
-# USAGE:
-#   slice_clips.sh [--dry-run] [--overwrite] [--clips FILE] <source_video>
+# USAGE (new, more ergonomic):
+#   A) Stamp-first (recommended for your workflow):
+#        slice_clips.sh [--dry-run] [--overwrite] [--source-dir DIR] --stamp "YYYY-MM-DD HHH" [--clips FILE]
+#
+#      - Finds the *raw* source video for the stamp in --source-dir (or cwd if omitted)
+#      - Finds the NDJSON for the stamp in --source-dir (unless --clips is provided)
+#
+#   B) Video-first:
+#        slice_clips.sh [--dry-run] [--overwrite] [--source-dir DIR] [--clips FILE] <source_video>
+#
+#      - Determines stamp in this order:
+#          1) --stamp (if provided)
+#          2) parse from filename prefix "YYYY-MM-DD HHH" (if present)
+#          3) file creation time via file-created-stamp.sh (fallback)
+#      - NDJSON discovery uses --source-dir if provided, else the source video's directory
 #
 # INPUT (NDJSON):
 #   One JSON object per line, required keys:
@@ -17,16 +30,8 @@ set -Eeuo pipefail
 #   Optional:
 #     summary  (string)
 #
-# NDJSON auto-discovery:
-#   If --clips is NOT provided, we:
-#     1) compute the stamp from the source video creation time (YYYY-MM-DD HHH)
-#     2) search in the source video's directory for:
-#          "YYYY-MM-DD HHH*.ndjson"
-#     3) require exactly one match, else error
-#
 # OUTPUT DIRECTORY:
-#   Clips are written into the SAME DIRECTORY as the input video:
-#     <input_dir>/
+#   Clips are written into the SAME DIRECTORY as the source video.
 #
 # OUTPUT FILE NAMES:
 #   "YYYY-MM-DD HHH {clip_id} <filename_hint>.mp4"
@@ -102,7 +107,11 @@ trap 'on_err $LINENO' ERR
 usage() {
   cat <<'EOF'
 Usage:
-  slice_clips.sh [--dry-run] [--overwrite] [--clips FILE] <source_video>
+  # Stamp-first (recommended):
+  slice_clips.sh [--dry-run] [--overwrite] [--source-dir DIR] --stamp "YYYY-MM-DD HHH" [--clips FILE]
+
+  # Video-first:
+  slice_clips.sh [--dry-run] [--overwrite] [--source-dir DIR] [--clips FILE] [--stamp "YYYY-MM-DD HHH"] <source_video>
 
 Flags:
   --dry-run
@@ -113,14 +122,26 @@ Flags:
     Re-create output clips even if the output file already exists.
     Env alternative: SLICE_CLIPS_OVERWRITE=1
 
+  --source-dir DIR
+    Directory used for discovery (raw source video + NDJSON).
+    - In stamp-first mode: REQUIRED (unless you want to use current directory).
+    - In video-first mode: overrides where we search for NDJSON (source video directory is still used for output).
+
+  --stamp "YYYY-MM-DD HHH"
+    Stamp to use for discovery + output filename prefix.
+
   --clips FILE
     Explicit NDJSON file to use (disables auto-discovery).
 
-NDJSON auto-discovery (default):
-  If --clips is omitted, the script:
-    - computes the source stamp (YYYY-MM-DD HHH) from creation time
-    - finds exactly one matching file in the same dir:
-        "YYYY-MM-DD HHH*.ndjson"
+NDJSON auto-discovery:
+  If --clips is omitted, we find exactly one matching file:
+    "<STAMP>*.ndjson"
+  in the discovery directory.
+
+Source video auto-discovery (stamp-first mode):
+  Finds exactly one raw mp4 matching:
+    "<STAMP>*.mp4"
+  EXCLUDING clip outputs that contain " {" in the filename.
 
 Output filenames:
   "YYYY-MM-DD HHH {clip_id} <source_video_filename_without_ext>.mp4"
@@ -140,6 +161,7 @@ normalize_bool() {
 }
 
 is_hhmmss() { [[ "$1" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]]; }
+stamp_is_valid() { [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]H[0-9]{2}$ ]]; }
 
 join_path() {
   local dir="$1"
@@ -185,6 +207,18 @@ resolve_stampper() {
   return 1
 }
 
+# Extract "YYYY-MM-DD HHH" from filename prefix if present.
+stamp_from_filename_prefix() {
+  local p="$1"
+  local b
+  b="$(basename -- "$p")"
+  if [[ "$b" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]H[0-9]{2}) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
 # Find exactly one "${stamp}*.ndjson" in $dir
 auto_find_ndjson_for_stamp() {
   local dir=$1
@@ -213,6 +247,40 @@ auto_find_ndjson_for_stamp() {
   die "Ambiguous NDJSON selection (use --clips FILE to choose one)"
 }
 
+# Find exactly one raw source mp4 matching "${stamp}*.mp4" excluding clip outputs containing " {"
+auto_find_source_video_for_stamp() {
+  local dir=$1
+  local stamp=$2
+
+  local matches=()
+  while IFS= read -r -d '' f; do
+    # Exclude clip outputs like: "STAMP {clip_01} ... .mp4"
+    local base
+    base="$(basename -- "$f")"
+    if [[ "$base" == *" {"* ]]; then
+      continue
+    fi
+    matches+=("$f")
+  done < <(
+    find "$dir" -maxdepth 1 -type f -name "${stamp}*.mp4" -print0
+  )
+
+  if ((${#matches[@]} == 1)); then
+    printf '%s\n' "${matches[0]}"
+    return 0
+  fi
+
+  if ((${#matches[@]} == 0)); then
+    die "No source video found matching '${stamp}*.mp4' in: $dir"
+  fi
+
+  warn "Multiple possible source videos match '${stamp}*.mp4' in: $dir"
+  for m in "${matches[@]}"; do
+    warn "  - $(basename -- "$m")"
+  done
+  die "Ambiguous source video selection (rename files or pass the source_video path explicitly)"
+}
+
 # ----------------------------
 # Header
 # ----------------------------
@@ -223,24 +291,43 @@ log "target fps : $TARGET_FPS"
 log "============================================================"
 
 # ============================================================
-# 1/6 Parse arguments
+# 1/7 Parse arguments
 # ============================================================
-step "1/6 Parse arguments"
+step "1/7 Parse arguments"
 
 CLI_DRY_RUN=false
 CLI_OVERWRITE=false
 EXPLICIT_CLIPS=""
+EXPLICIT_STAMP=""
+SOURCE_DIR=""
+SOURCE_VIDEO=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) CLI_DRY_RUN=true; shift ;;
     --overwrite) CLI_OVERWRITE=true; shift ;;
+
+    --source-dir)
+      shift
+      [[ $# -gt 0 ]] || die "--source-dir requires a value"
+      SOURCE_DIR="$1"
+      shift
+      ;;
+
+    --stamp)
+      shift
+      [[ $# -gt 0 ]] || die "--stamp requires a value"
+      EXPLICIT_STAMP="$1"
+      shift
+      ;;
+
     --clips)
       shift
       [[ $# -gt 0 ]] || die "--clips requires a value"
       EXPLICIT_CLIPS="$1"
       shift
       ;;
+
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     -*) usage; die "Unknown flag: $1" ;;
@@ -248,19 +335,24 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Positional: now only <source_video> is required
-if [[ $# -ne 1 ]]; then
+# Remaining positional args (0 or 1 supported)
+if [[ $# -gt 1 ]]; then
   usage
   exit 2
 fi
+if [[ $# -eq 1 ]]; then
+  SOURCE_VIDEO="$1"
+fi
 
-SOURCE_VIDEO="$1"
-ok "Source video: $SOURCE_VIDEO"
+# Validate stamp if provided
+if [[ -n "$EXPLICIT_STAMP" ]]; then
+  stamp_is_valid "$EXPLICIT_STAMP" || die "Invalid --stamp '$EXPLICIT_STAMP' (expected: YYYY-MM-DD HHH)"
+fi
 
 # ============================================================
-# 2/6 Resolve modes (dry-run + overwrite)
+# 2/7 Resolve modes (dry-run + overwrite)
 # ============================================================
-step "2/6 Resolve modes"
+step "2/7 Resolve modes"
 
 if [[ -n "${SLICE_CLIPS_DRY_RUN:-}" ]]; then
   DRY_RUN="$(normalize_bool "$SLICE_CLIPS_DRY_RUN")"
@@ -285,9 +377,9 @@ else
 fi
 
 # ============================================================
-# 3/6 Pre-flight checks
+# 3/7 Pre-flight checks
 # ============================================================
-step "3/6 Pre-flight checks"
+step "3/7 Pre-flight checks"
 
 need_cmd jq
 ok "Found dependency: jq"
@@ -298,26 +390,64 @@ ok "Found dependency: ffmpeg (required)"
 need_cmd find
 ok "Found dependency: find"
 
-[[ -f "$SOURCE_VIDEO" ]] || die "Source video not found: $SOURCE_VIDEO"
-ok "Source video exists"
+# Determine discovery directory
+DISCOVERY_DIR=""
+if [[ -n "$SOURCE_DIR" ]]; then
+  [[ -d "$SOURCE_DIR" ]] || die "--source-dir does not exist: $SOURCE_DIR"
+  DISCOVERY_DIR="$(
+    CDPATH= cd -- "$SOURCE_DIR" && pwd
+  )"
+else
+  DISCOVERY_DIR="$PWD"
+fi
+ok "Discovery dir: $DISCOVERY_DIR"
 
-STAMPPER="$(resolve_stampper)" || die "Missing helper: file-created-stamp.sh (expected next to this script or in PATH)"
-ok "Stamp helper: $STAMPPER"
+# Resolve source video:
+# - If positional <source_video> provided: use it
+# - Else: require --stamp and auto-discover the raw mp4 in discovery dir
+if [[ -n "$SOURCE_VIDEO" ]]; then
+  [[ -f "$SOURCE_VIDEO" ]] || die "Source video not found: $SOURCE_VIDEO"
+  ok "Source video (explicit): $SOURCE_VIDEO"
+else
+  [[ -n "$EXPLICIT_STAMP" ]] || die "Missing source video. Provide <source_video> OR use --stamp \"YYYY-MM-DD HHH\" (stamp-first mode)."
+  SOURCE_VIDEO="$(auto_find_source_video_for_stamp "$DISCOVERY_DIR" "$EXPLICIT_STAMP")"
+  ok "Source video (auto): $SOURCE_VIDEO"
+fi
 
+# Output directory is always the source video's directory
 INPUT_DIR="$(
   CDPATH= cd -- "$(dirname -- "$SOURCE_VIDEO")" && pwd
 )"
-ok "Input dir: $INPUT_DIR"
+ok "Output dir (source video dir): $INPUT_DIR"
 
-STAMP="$("$STAMPPER" "$SOURCE_VIDEO")"
-ok "Input stamp (creation time): $STAMP"
+# Resolve stamp:
+# precedence:
+#   1) --stamp
+#   2) filename prefix
+#   3) creation time stampper
+STAMP=""
+if [[ -n "$EXPLICIT_STAMP" ]]; then
+  STAMP="$EXPLICIT_STAMP"
+  ok "Stamp set via --stamp: $STAMP"
+else
+  if STAMP="$(stamp_from_filename_prefix "$SOURCE_VIDEO")"; then
+    ok "Stamp parsed from filename: $STAMP"
+  else
+    STAMPPER="$(resolve_stampper)" || die "Missing helper: file-created-stamp.sh (expected next to this script or in PATH)"
+    ok "Stamp helper: $STAMPPER"
+    STAMP="$("$STAMPPER" "$SOURCE_VIDEO")"
+    ok "Stamp from creation time: $STAMP"
+  fi
+fi
 
-# Determine NDJSON path
+# Determine NDJSON path:
+# - If --clips: use it
+# - Else: search "<STAMP>*.ndjson" in discovery directory (NOT necessarily input_dir)
 if [[ -n "$EXPLICIT_CLIPS" ]]; then
   NDJSON_PATH="$EXPLICIT_CLIPS"
   ok "Clips NDJSON (explicit): $NDJSON_PATH"
 else
-  NDJSON_PATH="$(auto_find_ndjson_for_stamp "$INPUT_DIR" "$STAMP")"
+  NDJSON_PATH="$(auto_find_ndjson_for_stamp "$DISCOVERY_DIR" "$STAMP")"
   ok "Clips NDJSON (auto): $NDJSON_PATH"
 fi
 
@@ -347,9 +477,9 @@ total="$(jq -nR '
 ok "Clips to process: $total"
 
 # ============================================================
-# 4/6 Slice clips
+# 4/7 Slice clips
 # ============================================================
-step "4/6 Slice clips"
+step "4/7 Slice clips"
 
 line_no=0
 processed=0
@@ -421,9 +551,9 @@ while IFS= read -r clip_json || [[ -n "$clip_json" ]]; do
 done < "$NDJSON_PATH"
 
 # ============================================================
-# 5/6 Summary
+# 5/7 Summary
 # ============================================================
-step "5/6 Summary"
+step "5/7 Summary"
 
 ok "NDJSON lines read : $line_no"
 ok "Clips processed   : $processed"
@@ -432,6 +562,8 @@ ok "Skipped           : $skipped"
 ok "Failed            : $failed"
 ok "Dry-run           : $DRY_RUN"
 ok "Overwrite         : $OVERWRITE"
+ok "Stamp             : $STAMP"
+ok "Discovery dir     : $DISCOVERY_DIR"
 ok "Output dir        : $INPUT_DIR"
 ok "Log file          : $LOG_FILE"
 
@@ -439,5 +571,5 @@ if [[ "$failed" -gt 0 ]]; then
   die "One or more clips failed to render (failed=$failed). See log: $LOG_FILE"
 fi
 
-step "6/6 DONE"
+step "6/7 DONE"
 log "All done."
