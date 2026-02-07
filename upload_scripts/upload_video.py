@@ -37,7 +37,6 @@ from googleapiclient.http import MediaFileUpload
 # CONFIG DIRECTORY (FIXED, NON-RELATIVE)
 # -----------------------------------------------------------------------------
 
-
 def ipf_config_dir() -> Path:
     """
     Fixed config directory for IPF automation scripts.
