@@ -1,90 +1,130 @@
+# filepath: file-created-stamp.sh
 #!/usr/bin/env bash
 set -euo pipefail
 IFS=$'\n\t'
 
+# ============================================================
+# file-created-stamp.sh
+# ============================================================
+# Prints a recording stamp in the format:
+#   YYYY-MM-DD HHH
+#
+# Resolution order:
+#   1) If filename begins with "YYYY-MM-DD HHH", use that.
+#   2) Otherwise, derive from file creation time (birth time).
+#
+# Examples:
+#   file-created-stamp.sh ./video.mp4
+#   file-created-stamp.sh ./*.mp4
+# ============================================================
+
 prog=${0##*/}
 
 usage() {
-	cat <<-EOF
-	Usage:
-	  $prog FILE...
+	cat >&2 <<EOF
+Usage:
+  $prog FILE...
 
-	Print the file creation time (birth time) as a timestamp:
-	  YYYY-MM-DD HHH
+Print the recording stamp (YYYY-MM-DD HHH) for each file.
 
-	Examples:
-	  $prog ./video.mp4
-	  $prog ./*.mp4
-	EOF
+Resolution order:
+  1) Filename prefix "YYYY-MM-DD HHH"
+  2) File creation time (birth time)
+
+Examples:
+  $prog ./video.mp4
+  $prog ./*.mp4
+EOF
+	exit 2
 }
 
 die() {
-	echo "$prog: $*" >&2
+	echo "ERR: $*" >&2
 	exit 1
 }
 
+# ------------------------------------------------------------
+# Try to extract full stamp from filename
+# ------------------------------------------------------------
+stamp_from_filename() {
+	local file=$1
+	local base=${file##*/}
+
+	# Match full stamp only (YYYY-MM-DD HHH)
+	if [[ "$base" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}\ H[0-9]{2}) ]]; then
+		echo "${BASH_REMATCH[1]}"
+		return 0
+	fi
+
+	return 1
+}
+
+# ------------------------------------------------------------
+# Convert epoch → stamp
+# ------------------------------------------------------------
 format_epoch_to_stamp() {
 	local epoch=$1
 	local stamp
 
-	case $(uname -s) in
-	Darwin)
-		stamp=$(date -r "$epoch" '+%Y-%m-%d H%H')
-		;;
-	Linux)
-		stamp=$(date -d "@$epoch" '+%Y-%m-%d H%H')
-		;;
-	*)
-		die "unsupported OS: $(uname -s)"
-		;;
-	esac
+	stamp=$(date -r "$epoch" '+%Y-%m-%d H%H') \
+		|| die "failed to format epoch: $epoch"
 
 	echo "$stamp"
 }
 
+# ------------------------------------------------------------
+# Get birth epoch (macOS + Linux support)
+# ------------------------------------------------------------
 birth_epoch_for_file() {
 	local file=$1
-	local epoch
+	local epoch=""
 
-	case $(uname -s) in
-	Darwin)
-		# %B: birth time in seconds since epoch
-		epoch=$(stat -f '%B' "$file") || return 1
-		;;
-	Linux)
-		# %W: birth time in seconds since epoch, -1 if unknown
-		epoch=$(stat -c '%W' "$file") || return 1
-		;;
-	*)
-		return 1
-		;;
-	esac
-
-	echo "$epoch"
-}
-
-main() {
-	if (($# == 0)); then
-		usage
-		exit 2
+	# macOS / BSD
+	if stat -f '%SB' -t '%s' "$file" >/dev/null 2>&1; then
+		epoch=$(stat -f '%SB' -t '%s' "$file") || return 1
+		echo "$epoch"
+		return 0
 	fi
 
-	local file epoch stamp
+	# GNU/Linux (if supported)
+	if stat -c '%W' "$file" >/dev/null 2>&1; then
+		epoch=$(stat -c '%W' "$file") || return 1
+		[[ "$epoch" != "-1" ]] || return 1
+		echo "$epoch"
+		return 0
+	fi
+
+	return 1
+}
+
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
+main() {
+	(($# > 0)) || usage
+
+	local file stamp epoch
 
 	for file in "$@"; do
-		if [[ ! -e "$file" ]]; then
-			die "not found: $file"
+		[[ -e "$file" ]] || die "not found: $file"
+
+		# ----------------------------------------------------
+		# 1) Filename-derived stamp (preferred)
+		# ----------------------------------------------------
+		if stamp=$(stamp_from_filename "$file"); then
+			if (($# == 1)); then
+				echo "$stamp"
+			else
+				printf '%s\t%s\n' "$stamp" "$file"
+			fi
+			continue
 		fi
 
-		epoch=$(birth_epoch_for_file "$file") || die "failed to read creation time: $file"
-
-		# GNU stat returns -1 when birth time is unavailable (common on some FS).
-		if [[ $epoch == "-1" || $epoch == "0" ]]; then
-			die "creation time not available for: $file"
-		fi
-		if ! [[ $epoch =~ ^[0-9]+$ ]]; then
-			die "unexpected creation time value '$epoch' for: $file"
-		fi
+		# ----------------------------------------------------
+		# 2) Creation-time fallback
+		# ----------------------------------------------------
+		epoch=$(birth_epoch_for_file "$file") \
+			|| die "failed to read creation time: $file"
 
 		stamp=$(format_epoch_to_stamp "$epoch")
 
