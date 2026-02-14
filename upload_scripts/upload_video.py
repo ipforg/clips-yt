@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence, cast
 
 from google.auth.transport.requests import Request
+from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import Resource, build
@@ -379,6 +380,14 @@ def get_credentials(
     scopes: Sequence[str],
     logger: logging.Logger,
 ) -> Credentials:
+    """
+    Load credentials from disk and ensure we have a valid access token.
+
+    Notes:
+    - Access tokens *always* expire.
+    - Long-lived access is achieved by storing a refresh token and refreshing
+      the access token as needed.
+    """
     if not paths.client_secrets_file.exists():
         raise FileNotFoundError(
             f"Missing OAuth client secrets file: {paths.client_secrets_file}"
@@ -390,30 +399,46 @@ def get_credentials(
         logger.debug("Loading OAuth token from %s", paths.token_file)
         creds = Credentials.from_authorized_user_file(str(paths.token_file), scopes)
 
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            logger.info("Refreshing OAuth token")
-            creds.refresh(Request())
-        else:
-            logger.info("Starting OAuth browser flow")
-            flow = InstalledAppFlow.from_client_secrets_file(
-                str(paths.client_secrets_file), scopes
-            )
-            creds = flow.run_local_server(port=0)
-
-        paths.token_file.write_text(creds.to_json(), encoding="utf-8")
-
-        # 🔐 Secure the token immediately
+    # If we have a refresh token, try to refresh when needed.
+    if creds and creds.expired and creds.refresh_token:
+        logger.info("Refreshing OAuth access token")
         try:
-            paths.token_file.chmod(0o600)
-            logger.debug("Set permissions 600 on %s", paths.token_file)
-        except PermissionError:
-            logger.warning(
-                "Could not chmod token file; please ensure it is not world-readable."
-            )
+            creds.refresh(Request())
+        except RefreshError:
+            # Token may have been revoked/expired server-side; fall back to re-auth.
+            logger.warning("Refresh failed; will re-run OAuth flow", exc_info=True)
+            creds = None
 
-        logger.info("Saved OAuth token to %s", paths.token_file)
+    # If no creds, or they are invalid, run the browser flow.
+    # IMPORTANT: we explicitly request offline access so we receive a refresh token.
+    if not creds or not creds.valid:
+        logger.info("Starting OAuth browser flow")
+        flow = InstalledAppFlow.from_client_secrets_file(
+            str(paths.client_secrets_file), scopes
+        )
 
+        # If we do not yet have a refresh token, force consent so Google issues one.
+        # (Google often returns a refresh token only on the first consent.)
+        creds = flow.run_local_server(
+            port=0,
+            access_type="offline",
+            prompt="consent",
+            include_granted_scopes="true",
+        )
+
+    # Persist updated credentials (including refreshed access token).
+    paths.token_file.write_text(creds.to_json(), encoding="utf-8")
+
+    # 🔐 Secure the token immediately
+    try:
+        paths.token_file.chmod(0o600)
+        logger.debug("Set permissions 600 on %s", paths.token_file)
+    except PermissionError:
+        logger.warning(
+            "Could not chmod token file; please ensure it is not world-readable."
+        )
+
+    logger.info("Saved OAuth token to %s", paths.token_file)
     return creds
 
 
