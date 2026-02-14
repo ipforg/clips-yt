@@ -1,124 +1,252 @@
-# Raw recording → clips → YouTube upload (end-to-end)
+# RAW RECORDING → CLIPS → YOUTUBE (Simple Guide)
 
-This is the **full pipeline** from a generated **clips JSON** to NDJSON, then slicing clips from a **raw recording**, then uploading those clips to YouTube.
+This guide walks you through the full process from a **raw satsang recording** to:
 
-> This guide shows the exact commands you run.
-> It assumes you are running these scripts from **inside** the `upload_scripts/` directory (or that `upload_scripts/` is on your PATH).
+1. Fetching the clips JSON  
+2. Extracting NDJSON  
+3. Slicing clips  
+4. Uploading to YouTube  
 
----
-
-## 0) Pick your two inputs
-
-You will need:
-
-1) **Clips JSON input** (the file that contains `.clips[]` objects):
-- Example: `./some_recording_clips.json`
-
-2) **Raw recording video** (the original recording you want to slice + upload clips from):
-- Example:
-  - `../mock_data/2025-12-13 intro and through out giood satsang over all.mp4`
-  - (or any other raw recording file path)
+You do **not** need to manually find or drag JSON files anymore — everything is automated.
 
 ---
 
-## 1) Extract NDJSON from the clips JSON
+# Before You Start
 
-This converts:
-- `input.json` (with `.clips[]`)  
-into
-- `input.ndjson` (one JSON object per line, containing `clip_id`, `start`, `end`, `summary`)
+You only need **one file**:
 
-### Dry-run
-There is no explicit dry-run flag here. To “dry-run”, just run the command and inspect the output file.
+👉 The raw satsang recording `.mp4`
 
-### Command
-```bash
-extract-long-clips-ndjson.sh ./some_recording_clips.json
+Example:
+
 ```
-
-### Output
-This writes an `.ndjson` file **next to the input JSON**:
-- `./some_recording_clips.ndjson`
+2025-12-13 intro and through out giood satsang over all.mp4
+```
 
 ---
 
-## 2) Slice clip MP4s from the raw recording (slice_clips.sh)
+# Step 1 — Open Terminal in the Recording Folder
 
-You can run this with a **raw filename** (recommended), and it will:
-- infer the stamp from filename prefix if present (`YYYY-MM-DD HHH ...`)
-- otherwise fall back to file creation time (via `file-created-stamp.sh`)
-- auto-discover the NDJSON for the inferred stamp in the discovery directory (defaults to current directory, or `--source-dir`)
+1. Open **Finder**
+2. Navigate to the folder containing the recording
+3. Right‑click inside the folder
+4. Click:
 
-### 2A) Dry-run (recommended first)
-```bash
-slice_clips.sh --dry-run --source-dir ../mock_data "../mock_data/2025-12-13 intro and through out giood satsang over all.mp4"
 ```
-
-### 2B) Real run (creates the clip files)
-```bash
-slice_clips.sh --source-dir ../mock_data "../mock_data/2025-12-13 intro and through out giood satsang over all.mp4"
+Open Terminal at Folder
 ```
-
-### Output
-Clip files are written into the **same directory as the raw recording**, named like:
-- `YYYY-MM-DD HHH {clip_id} <raw recording name>.mp4`
-
-### Log file for debugging
-`slice_clips.sh` appends logs to:
-- `slice_clips.log` (in the directory you ran it from)
-
-If anything fails, open that file first.
 
 ---
 
-## 3) Upload clip files to YouTube (upload_recording_clips.sh)
+# Step 2 — Fetch the Clips JSON
 
-This uploads **all clips for the recording**, then moves related files into **“In Process”**.
+This command will:
 
-You can call it with:
-- a raw recording file path (preferred), OR
-- `--stamp "YYYY-MM-DD HHH"`
-
-### 3A) Dry-run (single flag, still prints planned actions)
-```bash
-upload_recording_clips.sh --dry-run "../mock_data/2025-12-13 intro and through out giood satsang over all.mp4"
-```
-
-### 3B) Real run (uploads + moves to In Process)
-```bash
-upload_recording_clips.sh "../mock_data/2025-12-13 intro and through out giood satsang over all.mp4"
-```
-
-### Optional: specify stamp explicitly
-```bash
-upload_recording_clips.sh --dry-run --stamp "2025-12-13 H08"
-upload_recording_clips.sh --stamp "2025-12-13 H08"
-```
-
-### Log files for debugging
-When NOT running with verbose output, this script captures child output to:
-- `~/.config/ipf-scripts/upload_recording_clips.log`
-
-The underlying Python uploader also logs to:
-- `~/.config/ipf-scripts/upload_video.log`
-
-If uploads fail, check both logs.
+- Detect the recording timestamp automatically
+- Request the clips JSON from the server
+- Save it into the same folder as the recording
 
 ---
 
-## Debug checklist (quick)
+## Command
 
-If something doesn’t work:
+Type:
 
-1) **Check the log files**
-- `slice_clips.log`
-- `~/.config/ipf-scripts/upload_recording_clips.log`
-- `~/.config/ipf-scripts/upload_video.log`
+```
+fetch_clips_json.sh
+```
 
-2) **Confirm files exist where the scripts expect**
-- Raw recording file path is correct
-- NDJSON exists for the stamp (or pass it explicitly if needed)
+Then drag the `.mp4` file into Terminal.
 
-3) **Try the dry-run versions first**
-- `slice_clips.sh --dry-run ...`
-- `upload_recording_clips.sh --dry-run ...`
+Example:
+
+```
+fetch_clips_json.sh 2025-12-13 intro and through out giood satsang over all.mp4
+```
+
+Press **Enter**
+
+---
+
+## Result
+
+You will see a new JSON file appear:
+
+```
+2025-12-13 H08 [CLIPS] intro and through out giood satsang over all.json
+```
+
+If the clips file already exists, the script will skip automatically.
+
+---
+
+# Step 3 — Extract NDJSON
+
+This converts the clips JSON into slicing instructions.
+
+---
+
+## Command
+
+Type:
+
+```
+extract-long-clips-ndjson.sh
+```
+
+Then drag the clips JSON file into Terminal.
+
+Example:
+
+```
+extract-long-clips-ndjson.sh 2025-12-13 H08 [CLIPS] intro and through out giood satsang over all.json
+```
+
+Press **Enter**
+
+---
+
+## Result
+
+Creates:
+
+```
+2025-12-13 H08 [CLIPS] intro and through out giood satsang over all.ndjson
+```
+
+---
+
+# Step 4 — Slice Clip Videos
+
+This cuts the clips from the raw recording.
+
+---
+
+## Dry Run (Preview First — Recommended)
+
+Type:
+
+```
+slice_clips.sh --dry-run
+```
+
+Then drag the raw recording file in:
+
+```
+slice_clips.sh --dry-run 2025-12-13 intro and through out giood satsang over all.mp4
+```
+
+This previews what will happen without creating files.
+
+---
+
+## Real Run
+
+Type:
+
+```
+slice_clips.sh
+```
+
+Drag the raw recording into Terminal:
+
+```
+slice_clips.sh 2025-12-13 intro and through out giood satsang over all.mp4
+```
+
+Press **Enter**
+
+---
+
+## Result
+
+Clip videos will be created:
+
+```
+2025-12-13 H08 clip_01 intro and through out giood satsang over all.mp4
+2025-12-13 H08 clip_02 intro and through out giood satsang over all.mp4
+...
+```
+
+---
+
+# Step 5 — Upload Clips to YouTube
+
+Uploads all clips associated with the recording.
+
+---
+
+## Dry Run (Preview Uploads)
+
+Type:
+
+```
+upload_recording_clips.sh --dry-run
+```
+
+Drag the raw recording into Terminal:
+
+```
+upload_recording_clips.sh --dry-run 2025-12-13 intro and through out giood satsang over all.mp4
+```
+
+---
+
+## Real Upload
+
+Type:
+
+```
+upload_recording_clips.sh
+```
+
+Drag the raw recording into Terminal:
+
+```
+upload_recording_clips.sh 2025-12-13 intro and through out giood satsang over all.mp4
+```
+
+Press **Enter**
+
+---
+
+## Result
+
+- Clips upload to YouTube  
+- Files move into the **In Process** folder  
+
+---
+
+# Logs (If Something Goes Wrong)
+
+Check these log files:
+
+### Clip slicing
+```
+slice_clips.log
+```
+
+### Upload script
+```
+~/.config/ipf-scripts/upload_recording_clips.log
+```
+
+### YouTube uploader
+```
+~/.config/ipf-scripts/upload_video.log
+```
+
+---
+
+# Quick Summary
+
+| Step | Command |
+|------|---------|
+| Fetch JSON | `fetch_clips_json.sh <mp4>` |
+| Extract NDJSON | `extract-long-clips-ndjson.sh <json>` |
+| Slice clips | `slice_clips.sh <mp4>` |
+| Upload clips | `upload_recording_clips.sh <mp4>` |
+
+---
+
+You’re done 🎉
