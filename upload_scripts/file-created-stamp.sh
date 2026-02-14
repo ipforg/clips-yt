@@ -9,13 +9,19 @@ IFS=$'\n\t'
 # Prints a recording stamp in the format:
 #   YYYY-MM-DD HHH
 #
-# Resolution order:
-#   1) If filename begins with "YYYY-MM-DD HHH", use that.
-#   2) Otherwise, derive from file creation time (birth time).
+# Default resolution order:
+#   1) Filename prefix "YYYY-MM-DD HHH"
+#   2) File creation time (birth time)
+#
+# Options:
+#   --strict-filename-only   Only accept filename-derived full stamp; fail otherwise.
+#   --creation-only          Only use file creation time; ignore filename.
+#   -v, --verbose            Verbose logging to stderr.
 #
 # Examples:
 #   file-created-stamp.sh ./video.mp4
-#   file-created-stamp.sh ./*.mp4
+#   file-created-stamp.sh --strict-filename-only ./2026-02-14\ H08\ satsang.mp4
+#   file-created-stamp.sh --creation-only -v ./*.mp4
 # ============================================================
 
 prog=${0##*/}
@@ -23,17 +29,22 @@ prog=${0##*/}
 usage() {
 	cat >&2 <<EOF
 Usage:
-  $prog FILE...
+  $prog [OPTIONS] FILE...
 
-Print the recording stamp (YYYY-MM-DD HHH) for each file.
+Options:
+  --strict-filename-only   Only accept filename-derived full stamp; fail otherwise.
+  --creation-only          Only use file creation time (birth time); ignore filename.
+  -v, --verbose            Verbose logging to stderr.
+  -h, --help               Show help.
 
-Resolution order:
-  1) Filename prefix "YYYY-MM-DD HHH"
-  2) File creation time (birth time)
+Output:
+  If one FILE is provided: prints "YYYY-MM-DD HHH"
+  If multiple FILEs: prints "STAMP<TAB>FILE" per line.
 
 Examples:
   $prog ./video.mp4
-  $prog ./*.mp4
+  $prog --strict-filename-only ./2026-02-14\\ H08\\ satsang.mp4
+  $prog --creation-only -v ./*.mp4
 EOF
 	exit 2
 }
@@ -41,6 +52,15 @@ EOF
 die() {
 	echo "ERR: $*" >&2
 	exit 1
+}
+
+VERBOSE=0
+STRICT_FILENAME_ONLY=0
+CREATION_ONLY=0
+
+vlog() {
+	((VERBOSE == 1)) || return 0
+	echo "INFO: $*" >&2
 }
 
 # ------------------------------------------------------------
@@ -57,6 +77,11 @@ stamp_from_filename() {
 	fi
 
 	return 1
+}
+
+validate_stamp() {
+	local s=$1
+	[[ "$s" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ H[0-9]{2}$ ]]
 }
 
 # ------------------------------------------------------------
@@ -98,37 +123,93 @@ birth_epoch_for_file() {
 }
 
 # ------------------------------------------------------------
+# Arg parsing
+# ------------------------------------------------------------
+parse_args() {
+	local arg
+	while (($# > 0)); do
+		arg=$1
+		case "$arg" in
+			--strict-filename-only)
+				STRICT_FILENAME_ONLY=1
+				shift
+				;;
+			--creation-only)
+				CREATION_ONLY=1
+				shift
+				;;
+			-v|--verbose)
+				VERBOSE=1
+				shift
+				;;
+			-h|--help)
+				usage
+				;;
+			--)
+				shift
+				break
+				;;
+			-*)
+				die "unknown option: $arg (use --help)"
+				;;
+			*)
+				break
+				;;
+		esac
+	done
+
+	# Remaining are files
+	FILES=("$@")
+
+	if ((STRICT_FILENAME_ONLY == 1 && CREATION_ONLY == 1)); then
+		die "cannot use --strict-filename-only and --creation-only together"
+	fi
+}
+
+# ------------------------------------------------------------
 # Main
 # ------------------------------------------------------------
 main() {
-	(($# > 0)) || usage
+	parse_args "$@"
+	((${#FILES[@]} > 0)) || usage
+
+	vlog "Options: strict-filename-only=$STRICT_FILENAME_ONLY, creation-only=$CREATION_ONLY, verbose=$VERBOSE"
 
 	local file stamp epoch
 
-	for file in "$@"; do
+	for file in "${FILES[@]}"; do
 		[[ -e "$file" ]] || die "not found: $file"
 
-		# ----------------------------------------------------
-		# 1) Filename-derived stamp (preferred)
-		# ----------------------------------------------------
-		if stamp=$(stamp_from_filename "$file"); then
-			if (($# == 1)); then
-				echo "$stamp"
+		vlog "Processing: $file"
+
+		stamp=""
+
+		if ((CREATION_ONLY == 1)); then
+			vlog "Mode: creation-only (ignoring filename)"
+		else
+			if stamp=$(stamp_from_filename "$file"); then
+				vlog "Derived stamp from filename: $stamp"
 			else
-				printf '%s\t%s\n' "$stamp" "$file"
+				vlog "No full stamp found in filename"
 			fi
-			continue
 		fi
 
-		# ----------------------------------------------------
-		# 2) Creation-time fallback
-		# ----------------------------------------------------
-		epoch=$(birth_epoch_for_file "$file") \
-			|| die "failed to read creation time: $file"
+		if [[ -n "$stamp" ]]; then
+			validate_stamp "$stamp" || die "invalid filename-derived stamp: '$stamp' (expected 'YYYY-MM-DD HHH')"
+		else
+			if ((STRICT_FILENAME_ONLY == 1)); then
+				die "strict mode: filename does not begin with 'YYYY-MM-DD HHH': ${file##*/}"
+			fi
 
-		stamp=$(format_epoch_to_stamp "$epoch")
+			vlog "Falling back to creation time"
+			epoch=$(birth_epoch_for_file "$file") || die "failed to read creation time: $file"
+			vlog "Birth epoch: $epoch"
+			stamp=$(format_epoch_to_stamp "$epoch")
+			validate_stamp "$stamp" || die "invalid creation-derived stamp: '$stamp' (expected 'YYYY-MM-DD HHH')"
+			vlog "Derived stamp from creation time: $stamp"
+		fi
 
-		if (($# == 1)); then
+		if ((${#FILES[@]} == 1)); then
 			echo "$stamp"
 		else
 			printf '%s\t%s\n' "$stamp" "$file"
@@ -136,4 +217,5 @@ main() {
 	done
 }
 
+FILES=()
 main "$@"
