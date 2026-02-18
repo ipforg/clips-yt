@@ -47,15 +47,19 @@ trap 'on_err $LINENO' ERR
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  extract_long_clips_ndjson.sh <input.json> [output_filename]
+  extract_long_clips_ndjson.sh <input.json|input.mp4> [output_filename]
 
 Description:
-  Reads <input.json>, selects clips where .media_type == "long_video",
+  Reads clip JSON (either provided directly, or derived from an input .mp4),
+  selects clips where .media_type == "long_video",
   and writes NDJSON containing:
     clip_id, start, end, summary
 
 Arguments:
-  input.json        Path to input JSON file (must exist)
+  input.json|input.mp4  Path to input JSON file (must exist), or a .mp4 recording.
+                   If a .mp4 is provided, the script will:
+                     1) derive a stamp via file-created-stamp.sh (YYYY-MM-DD HHH)
+                     2) look for a JSON file in the SAME DIRECTORY whose filename begins with that stamp
   output_filename   Optional output filename (written in same directory as input)
                    Default: <input filename>.ndjson
 
@@ -68,6 +72,10 @@ Examples:
 
   extract_long_clips_ndjson.sh /path/to/input.json my_long_clips.ndjson
   # writes /path/to/my_long_clips.ndjson
+
+  extract_long_clips_ndjson.sh /path/to/recording.mp4
+  # derives stamp from recording.mp4, finds matching JSON, then writes <json>.ndjson
+  # writes /path/to/my_long_clips.ndjson
 EOF
 }
 
@@ -76,6 +84,29 @@ EOF
 # ----------------------------
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
+
+
+# ----------------------------
+# Locate file-created-stamp.sh (when input is a media file)
+# ----------------------------
+find_file_created_stamp() {
+  local script_dir=""
+  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+  # Prefer sibling script next to this script
+  if [[ -x "$script_dir/file-created-stamp.sh" ]]; then
+    echo "$script_dir/file-created-stamp.sh"
+    return 0
+  fi
+
+  # Fall back to PATH
+  if command -v file-created-stamp.sh >/dev/null 2>&1; then
+    command -v file-created-stamp.sh
+    return 0
+  fi
+
+  return 1
 }
 
 # ----------------------------
@@ -107,23 +138,121 @@ ensure_trailing_newline() {
 # ============================================================
 step "1/5 Parse arguments"
 
-if [[ $# -lt 1 || $# -gt 2 ]]; then
+# Accept either:
+#   extract_long_clips_ndjson.sh <input.json|input.mp4> [output_filename]
+# …and be resilient when the input path contains spaces but was not quoted.
+# In that case, the shell may split it into multiple args. We reconstruct the
+# intended input path by joining args back together (optionally treating the
+# last arg as output_filename).
+if [[ $# -lt 1 ]]; then
   usage
   exit 2
 fi
 
-INPUT_JSON="$1"
-[[ -n "$INPUT_JSON" ]] || { usage; exit 2; }
+OUTPUT_ARG=""
+INPUT_ARG=""
 
-# Default output basename: "<input filename without extension>.ndjson"
+if [[ $# -le 2 && -f "$1" ]]; then
+  # Normal case: input path is a single arg (quoted or no spaces)
+  INPUT_ARG="$1"
+  OUTPUT_ARG="${2:-}"
+else
+  # Possibly: unquoted input path with spaces -> many args.
+  # Heuristic: if the last arg looks like an output filename, treat it as such.
+  last="${!#}"
+
+  # Consider it an output filename if:
+  # - it does NOT exist as a file, AND
+  # - it does NOT look like an input (.json/.mp4)
+  if [[ $# -ge 2 && ! -f "$last" && "$last" != *.json && "$last" != *.mp4 ]]; then
+    OUTPUT_ARG="$last"
+    # Join all but last as the input path
+    INPUT_ARG="$(printf "%s " "${@:1:$#-1}")"
+    INPUT_ARG="${INPUT_ARG% }"
+  else
+    # Join all args as the input path
+    INPUT_ARG="$(printf "%s " "$@")"
+    INPUT_ARG="${INPUT_ARG% }"
+  fi
+
+  [[ -f "$INPUT_ARG" ]] || die "Input file not found (quote the path if it contains spaces): $INPUT_ARG"
+fi
+
+[[ -n "$INPUT_ARG" ]] || { usage; exit 2; }
+
+# If input is a JSON file, use it directly.
+# If input is a .mp4 file, derive the stamp via file-created-stamp.sh and locate the JSON
+# file in the SAME DIRECTORY whose filename begins with that stamp.
+INPUT_JSON=""
+DERIVED_FROM_MP4=0
+
+if [[ "$INPUT_ARG" == *.json ]]; then
+  INPUT_JSON="$INPUT_ARG"
+else
+  # Treat non-JSON input as a media recording (intended: .mp4)
+  DERIVED_FROM_MP4=1
+
+  [[ -f "$INPUT_ARG" ]] || die "Input media file not found: $INPUT_ARG"
+
+  FILE_CREATED_STAMP="$(find_file_created_stamp)" \
+    || die "Cannot locate file-created-stamp.sh (expected next to this script or on PATH)"
+
+  ok "Using file-created-stamp: $FILE_CREATED_STAMP"
+
+  STAMP="$("$FILE_CREATED_STAMP" "$INPUT_ARG")" \
+    || die "Failed to derive stamp from media file: $INPUT_ARG"
+
+  ok "Derived stamp: $STAMP"
+
+  INPUT_DIR_FOR_MP4="$(
+    cd -- "$(dirname -- "$INPUT_ARG")" && pwd
+  )"
+
+  # Find JSON candidates whose filename begins with the stamp (same directory as the mp4)
+  shopt -s nullglob
+  CANDIDATES=( "$INPUT_DIR_FOR_MP4/${STAMP}"*.json )
+  shopt -u nullglob
+
+  if (( ${#CANDIDATES[@]} == 0 )); then
+    die "No JSON file found in '$INPUT_DIR_FOR_MP4' beginning with stamp '$STAMP' (expected something like '${STAMP} ... .json')"
+  fi
+
+  if (( ${#CANDIDATES[@]} == 1 )); then
+    INPUT_JSON="${CANDIDATES[0]}"
+  else
+    # Prefer something that looks like the main clips JSON
+    PREF=()
+    for f in "${CANDIDATES[@]}"; do
+      base="$(basename -- "$f")"
+      if [[ "$base" == *clips*.json || "$base" == *clip*.json ]]; then
+        PREF+=( "$f" )
+      fi
+    done
+
+    if (( ${#PREF[@]} == 1 )); then
+      INPUT_JSON="${PREF[0]}"
+    else
+      warn "Multiple matching JSON files found for stamp '$STAMP':"
+      for f in "${CANDIDATES[@]}"; do
+        warn "  - $f"
+      done
+      die "Ambiguous JSON selection. Rename so only one JSON begins with '$STAMP', or pass the JSON file explicitly."
+    fi
+  fi
+
+  ok "Resolved JSON from media file: $INPUT_JSON"
+fi
+
+# Default output basename: "<input JSON filename without extension>.ndjson"
 # Example: foo.json -> foo.ndjson
 DEFAULT_OUT_BASENAME="$(basename -- "$INPUT_JSON")"
 DEFAULT_OUT_BASENAME="${DEFAULT_OUT_BASENAME%.*}.ndjson"
 
-OUT_BASENAME="${2:-$DEFAULT_OUT_BASENAME}"
+OUT_BASENAME="${OUTPUT_ARG:-$DEFAULT_OUT_BASENAME}"
 [[ -n "$OUT_BASENAME" ]] || { usage; exit 2; }
 
-ok "Input:  $INPUT_JSON"
+ok "Input:  $INPUT_ARG"
+ok "JSON:   $INPUT_JSON"
 ok "Output: (same dir as input) / $OUT_BASENAME"
 
 # ============================================================
