@@ -18,6 +18,13 @@ fi
 # ============================================================
 # Slice clip segments from a source video using ffmpeg.
 #
+# This version:
+# - If hook exists: PREPEND hook segment to the beginning by concatenating:
+#     [hook_start -> hook_end] + [clip_start -> clip_end]
+#   even if the hook range lies within the main clip range.
+# - Output filename:
+#     "YYYY-MM-DD HHH {clip_id} VIDEO_TITLE_FROM_NDJSON.mp4"
+#
 # USAGE:
 #   A) Stamp-first (recommended):
 #        slice_clips.sh [--dry-run] [--overwrite] [--source-dir DIR] --stamp "YYYY-MM-DD HHH" [--clips FILE]
@@ -33,8 +40,6 @@ fi
 #
 # Output:
 #   - Output clips are written to the SAME DIRECTORY as the source video.
-#   - Output filename:
-#       "YYYY-MM-DD HHH {clip_id} <source_video_filename_without_ext>.mp4"
 #
 # Dry-run precedence:
 #   1) SLICE_CLIPS_DRY_RUN env var (or loaded from .env)
@@ -74,11 +79,13 @@ load_dotenv_if_present() {
     local val="${line#*=}"
 
     # strip simple surrounding quotes
-    val="${val%\"}"; val="${val#\"}"
-    val="${val%\'}"; val="${val#\'}"
+    val="${val%\"}"
+    val="${val#\"}"
+    val="${val%\'}"
+    val="${val#\'}"
 
     export "$key=$val"
-  done < "$env_file"
+  done <"$env_file"
 }
 
 load_dotenv_if_present
@@ -89,12 +96,15 @@ load_dotenv_if_present
 LOG_FILE="${SLICE_CLIPS_LOG_FILE:-slice_clips.log}"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
-ts()   { date +'%F %T'; }
-log()  { printf '[%s] %s\n' "$(ts)" "$*"; }
+ts() { date +'%F %T'; }
+log() { printf '[%s] %s\n' "$(ts)" "$*"; }
 step() { printf '\n[%s] %s\n' "$(ts)" "$*"; }
-ok()   { printf '[%s] OK: %s\n' "$(ts)" "$*"; }
+ok() { printf '[%s] OK: %s\n' "$(ts)" "$*"; }
 warn() { printf '[%s] WARN: %s\n' "$(ts)" "$*"; }
-die()  { printf '[%s] ERR: %s\n' "$(ts)" "$*"; exit 1; }
+die() {
+  printf '[%s] ERR: %s\n' "$(ts)" "$*"
+  exit 1
+}
 
 # Best-effort error banner (without ERR trap + set -E)
 on_exit() {
@@ -144,6 +154,15 @@ Source video auto-discovery (stamp-first mode):
   Finds exactly one raw mp4 matching:
     "<STAMP>*.mp4"
   EXCLUDING clip outputs that contain " {" in the filename.
+
+NDJSON required fields (per line):
+  id (string)
+  clip_start (HH:MM:SS)
+  clip_end (HH:MM:SS)
+  hook_start (HH:MM:SS or null)
+  hook_end (HH:MM:SS or null)
+  video_title (string or null)
+  summary (string or null)
 EOF
 }
 
@@ -155,9 +174,9 @@ normalize_bool() {
   local val
   val="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
   case "$val" in
-    1|true|yes|on)  echo "true" ;;
-    0|false|no|off) echo "false" ;;
-    *) die "Invalid boolean value: '$1' (expected 1/0/true/false/yes/no/on/off)" ;;
+  1 | true | yes | on) echo "true" ;;
+  0 | false | no | off) echo "false" ;;
+  *) die "Invalid boolean value: '$1' (expected 1/0/true/false/yes/no/on/off)" ;;
   esac
 }
 
@@ -279,6 +298,20 @@ auto_find_source_video_for_stamp() {
 #   SLICE_CLIPS_FFMPEG=/opt/homebrew/bin/ffmpeg
 FFMPEG_BIN="${SLICE_CLIPS_FFMPEG:-ffmpeg}"
 
+# ============================================================
+# Temp cleanup for per-clip concat artifacts
+# ============================================================
+TMP_FILES=()
+cleanup_tmp_files() {
+  if ((${#TMP_FILES[@]} > 0)); then
+    for f in "${TMP_FILES[@]}"; do
+      [[ -n "$f" && -e "$f" ]] && rm -f -- "$f" || true
+    done
+    TMP_FILES=()
+  fi
+}
+trap cleanup_tmp_files RETURN
+
 # ----------------------------
 # Header
 # ----------------------------
@@ -303,34 +336,49 @@ SOURCE_VIDEO=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run) CLI_DRY_RUN=true; shift ;;
-    --overwrite) CLI_OVERWRITE=true; shift ;;
+  --dry-run)
+    CLI_DRY_RUN=true
+    shift
+    ;;
+  --overwrite)
+    CLI_OVERWRITE=true
+    shift
+    ;;
 
-    --source-dir)
-      shift
-      [[ $# -gt 0 ]] || die "--source-dir requires a value"
-      SOURCE_DIR="$1"
-      shift
-      ;;
+  --source-dir)
+    shift
+    [[ $# -gt 0 ]] || die "--source-dir requires a value"
+    SOURCE_DIR="$1"
+    shift
+    ;;
 
-    --stamp)
-      shift
-      [[ $# -gt 0 ]] || die "--stamp requires a value"
-      EXPLICIT_STAMP="$1"
-      shift
-      ;;
+  --stamp)
+    shift
+    [[ $# -gt 0 ]] || die "--stamp requires a value"
+    EXPLICIT_STAMP="$1"
+    shift
+    ;;
 
-    --clips)
-      shift
-      [[ $# -gt 0 ]] || die "--clips requires a value"
-      EXPLICIT_CLIPS="$1"
-      shift
-      ;;
+  --clips)
+    shift
+    [[ $# -gt 0 ]] || die "--clips requires a value"
+    EXPLICIT_CLIPS="$1"
+    shift
+    ;;
 
-    -h|--help) usage; exit 0 ;;
-    --) shift; break ;;
-    -*) usage; die "Unknown flag: $1" ;;
-    *) break ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  --)
+    shift
+    break
+    ;;
+  -*)
+    usage
+    die "Unknown flag: $1"
+    ;;
+  *) break ;;
   esac
 done
 
@@ -443,17 +491,18 @@ fi
 [[ -f "$NDJSON_PATH" ]] || die "NDJSON file not found: $NDJSON_PATH"
 ok "NDJSON file exists"
 
-SRC_BASE_NO_EXT="$(basename_no_ext "$SOURCE_VIDEO")"
-SAFE_SRC_BASE="$(sanitize_filename_keep_spaces "$SRC_BASE_NO_EXT")"
-
-log "Validating NDJSON objects (clip_id/start/end per line)..."
+# Validate NDJSON schema expected by this script
+log "Validating NDJSON objects (id/clip_start/clip_end/hook_start/hook_end/video_title per line)..."
 jq -e '
   (type == "object")
-  and (.clip_id | type == "string")
-  and (.start   | type == "string")
-  and (.end     | type == "string")
-' "$NDJSON_PATH" >/dev/null \
-  || die "Input is not valid NDJSON with clip_id/start/end per line."
+  and (.id         | type == "string")
+  and (.clip_start | type == "string")
+  and (.clip_end   | type == "string")
+  and (has("hook_start") and ( (.hook_start == null) or (.hook_start | type == "string") ))
+  and (has("hook_end")   and ( (.hook_end   == null) or (.hook_end   | type == "string") ))
+  and (has("video_title") and ( (.video_title == null) or (.video_title | type == "string") ))
+' "$NDJSON_PATH" >/dev/null ||
+  die "Input is not valid NDJSON with id/clip_start/clip_end/hook_start/hook_end/video_title per line."
 ok "NDJSON validated"
 
 total="$(jq -nR '
@@ -464,6 +513,61 @@ total="$(jq -nR '
   ] | length
 ' "$NDJSON_PATH")"
 ok "Clips to process: $total"
+
+# ============================================================
+# Helper: slice a segment to a file (re-encode video, copy audio)
+# ============================================================
+slice_segment() {
+  local start="$1"
+  local end="$2"
+  local out="$3"
+
+  log "CMD: $FFMPEG_BIN -hide_banner -y -nostdin -ss \"$start\" -to \"$end\" -i \"$SOURCE_VIDEO\" ... -> \"$out\""
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    ok "Dry-run: not executing ffmpeg for segment"
+    return 0
+  fi
+
+  "$FFMPEG_BIN" -hide_banner -y -nostdin \
+    -ss "$start" -to "$end" -i "$SOURCE_VIDEO" \
+    -map 0:v:0 -map 0:a? \
+    -r "$TARGET_FPS" \
+    -c:v libx264 \
+    -pix_fmt yuv420p \
+    -profile:v main \
+    -movflags +faststart \
+    -c:a aac -b:a 192k \
+    "$out"
+}
+
+# ============================================================
+# Helper: concat two mp4 files into output (stream copy)
+# ============================================================
+concat_two_mp4() {
+  local a="$1"
+  local b="$2"
+  local out="$3"
+  local list_file="$4"
+
+  # concat demuxer requires identical codecs/params (we enforce by encoding both segments the same way)
+  {
+    printf "file '%s'\n" "$a"
+    printf "file '%s'\n" "$b"
+  } >"$list_file"
+
+  log "CMD: $FFMPEG_BIN -hide_banner -y -nostdin -f concat -safe 0 -i \"$list_file\" -c copy \"$out\""
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    ok "Dry-run: not executing ffmpeg concat"
+    return 0
+  fi
+
+  "$FFMPEG_BIN" -hide_banner -y -nostdin \
+    -f concat -safe 0 -i "$list_file" \
+    -c copy \
+    "$out"
+}
 
 # ============================================================
 # 4/7 Slice clips
@@ -484,19 +588,35 @@ while IFS= read -r clip_json || [[ -n "$clip_json" ]]; do
     continue
   fi
 
-  clip_id="$(jq -er '.clip_id' <<<"$clip_json")"
-  start="$(jq -er '.start' <<<"$clip_json")"
-  end="$(jq -er '.end' <<<"$clip_json")"
+  clip_id="$(jq -er '.id' <<<"$clip_json")"
+  clip_start="$(jq -er '.clip_start' <<<"$clip_json")"
+  clip_end="$(jq -er '.clip_end' <<<"$clip_json")"
+
+  hook_start="$(jq -r '.hook_start // empty' <<<"$clip_json")"
+  hook_end="$(jq -r '.hook_end // empty' <<<"$clip_json")"
+
+  video_title="$(jq -r '.video_title // ""' <<<"$clip_json")"
   summary="$(jq -r '.summary // ""' <<<"$clip_json")"
 
   processed=$((processed + 1))
 
-  is_hhmmss "$start" || die "Line $line_no: invalid start '$start' (expected HH:MM:SS)"
-  is_hhmmss "$end"   || die "Line $line_no: invalid end '$end' (expected HH:MM:SS)"
+  is_hhmmss "$clip_start" || die "Line $line_no: invalid clip_start '$clip_start' (expected HH:MM:SS)"
+  is_hhmmss "$clip_end" || die "Line $line_no: invalid clip_end '$clip_end' (expected HH:MM:SS)"
+
+  has_hook=false
+  if [[ -n "${hook_start:-}" || -n "${hook_end:-}" ]]; then
+    [[ -n "${hook_start:-}" ]] || die "Line $line_no: hook_end present but hook_start is missing"
+    [[ -n "${hook_end:-}" ]] || die "Line $line_no: hook_start present but hook_end is missing"
+    is_hhmmss "$hook_start" || die "Line $line_no: invalid hook_start '$hook_start' (expected HH:MM:SS)"
+    is_hhmmss "$hook_end" || die "Line $line_no: invalid hook_end '$hook_end' (expected HH:MM:SS)"
+    has_hook=true
+  fi
 
   safe_clip_id="$(sanitize_filename_keep_spaces "$clip_id")"
+  safe_title="$(sanitize_filename_keep_spaces "$video_title")"
+  [[ -n "$safe_title" ]] || safe_title="VIDEO"
 
-  out_name="${STAMP} {${safe_clip_id}} ${SAFE_SRC_BASE}.mp4"
+  out_name="${STAMP} {${safe_clip_id}} ${safe_title}.mp4"
   out_file="$(join_path "$INPUT_DIR" "$out_name")"
 
   if [[ -e "$out_file" && "$OVERWRITE" != "true" ]]; then
@@ -506,36 +626,37 @@ while IFS= read -r clip_json || [[ -n "$clip_json" ]]; do
   fi
 
   log "Clip ${processed}/${total} → $out_file"
+  [[ -n "$video_title" ]] && log "  title  : $video_title"
   [[ -n "$summary" ]] && log "  summary: (present)"
-  log "  slice: $start → $end"
 
-  log "CMD: $FFMPEG_BIN -hide_banner -y -nostdin -ss \"$start\" -to \"$end\" -i \"$SOURCE_VIDEO\" ..."
+  if [[ "$has_hook" == "true" ]]; then
+    log "  plan   : CONCAT [hook $hook_start→$hook_end] + [main $clip_start→$clip_end]"
 
-  if [[ "$DRY_RUN" == "true" ]]; then
-    ok "Dry-run: not executing ffmpeg"
-    succeeded=$((succeeded + 1))
-    continue
-  fi
+    # temp files in output dir (keeps paths simple for concat list quoting)
+    seg_a="$(mktemp "${INPUT_DIR}/.${STAMP}.${safe_clip_id}.hook.XXXXXX.mp4")"
+    seg_b="$(mktemp "${INPUT_DIR}/.${STAMP}.${safe_clip_id}.main.XXXXXX.mp4")"
+    list_f="$(mktemp "${INPUT_DIR}/.${STAMP}.${safe_clip_id}.concat.XXXXXX.txt")"
 
-  if "$FFMPEG_BIN" -hide_banner -y -nostdin \
-      -ss "$start" -to "$end" -i "$SOURCE_VIDEO" \
-      -map 0:v:0 -map 0:a? \
-      -r "$TARGET_FPS" \
-      -c:v libx264 \
-      -pix_fmt yuv420p \
-      -profile:v main \
-      -movflags +faststart \
-      -c:a copy \
-      "$out_file"
-  then
+    TMP_FILES+=("$seg_a" "$seg_b" "$list_f")
+
+    slice_segment "$hook_start" "$hook_end" "$seg_a"
+    slice_segment "$clip_start" "$clip_end" "$seg_b"
+
+    concat_two_mp4 "$seg_a" "$seg_b" "$out_file" "$list_f"
+
+    # cleanup these temps eagerly (also covered by RETURN trap)
+    cleanup_tmp_files
+
     ok "Wrote: $out_file"
     succeeded=$((succeeded + 1))
   else
-    warn "ffmpeg failed for: $out_file"
-    failed=$((failed + 1))
+    log "  plan   : SLICE [main $clip_start→$clip_end]"
+    slice_segment "$clip_start" "$clip_end" "$out_file"
+    ok "Wrote: $out_file"
+    succeeded=$((succeeded + 1))
   fi
 
-done < "$NDJSON_PATH"
+done <"$NDJSON_PATH"
 
 # ============================================================
 # 5/7 Summary
