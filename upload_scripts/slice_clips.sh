@@ -16,41 +16,20 @@ fi
 # ============================================================
 # slice_clips.sh
 # ============================================================
-# Slice clip segments from a source video using ffmpeg.
+# Orchestrator:
+# - Discovers source video + NDJSON
+# - Validates NDJSON
+# - Computes slice inputs (hook/main bounds)
+# - Delegates ALL actual ffmpeg slicing/transforming to:
+#     ./slice_clip_render.sh
 #
-# This version:
-# - If hook exists: PREPEND hook segment to the beginning by concatenating:
-#     [hook_start -> hook_end] + [clip_start -> clip_end]
-#   even if the hook range lies within the main clip range.
-# - Output filename:
-#     "YYYY-MM-DD HHH {clip_id} VIDEO_TITLE_FROM_NDJSON.mp4"
+# Output filename:
+#   "YYYY-MM-DD HHH {clip_id} VIDEO_TITLE_FROM_NDJSON.mp4"
 #
-# USAGE:
-#   A) Stamp-first (recommended):
-#        slice_clips.sh [--dry-run] [--overwrite] [--source-dir DIR] --stamp "YYYY-MM-DD HHH" [--clips FILE]
-#
-#   B) Video-first:
-#        slice_clips.sh [--dry-run] [--overwrite] [--source-dir DIR] [--clips FILE] [--stamp "YYYY-MM-DD HHH"] <source_video>
-#
-# Discovery notes:
-#   - In stamp-first mode, source video is auto-discovered in the discovery dir:
-#       "<STAMP>*.mp4" excluding outputs that contain " {"
-#   - NDJSON is auto-discovered in the discovery dir:
-#       "<STAMP>*.ndjson" (must match exactly one)
-#
-# Output:
-#   - Output clips are written to the SAME DIRECTORY as the source video.
-#
-# Dry-run precedence:
-#   1) SLICE_CLIPS_DRY_RUN env var (or loaded from .env)
-#   2) --dry-run flag
-# Overwrite precedence:
-#   1) SLICE_CLIPS_OVERWRITE env var (or loaded from .env)
-#   2) --overwrite flag
-#
-# Important fix:
-#   - We execute ffmpeg directly (not via an array command expansion) to avoid
-#     rare shell/word-splitting edge cases that can yield “anner: command not found”.
+# Hook behavior:
+# - If hook_start/hook_end exist, we ALWAYS prepend the hook by delegating:
+#     hook_start, hook_end, clip_start, clip_end
+#   The helper decides how to render this (currently: concat hook + main).
 # ============================================================
 
 TARGET_FPS=25
@@ -127,7 +106,7 @@ Usage:
 
 Flags:
   --dry-run
-    Print ffmpeg commands but do not execute them.
+    Print operations but do not execute the helper’s ffmpeg work.
     Env alternative: SLICE_CLIPS_DRY_RUN=1
 
   --overwrite
@@ -145,16 +124,6 @@ Flags:
   --clips FILE
     Explicit NDJSON file to use (disables auto-discovery).
 
-NDJSON auto-discovery:
-  If --clips is omitted, we find exactly one matching file:
-    "<STAMP>*.ndjson"
-  in the discovery directory.
-
-Source video auto-discovery (stamp-first mode):
-  Finds exactly one raw mp4 matching:
-    "<STAMP>*.mp4"
-  EXCLUDING clip outputs that contain " {" in the filename.
-
 NDJSON required fields (per line):
   id (string)
   clip_start (HH:MM:SS)
@@ -162,7 +131,6 @@ NDJSON required fields (per line):
   hook_start (HH:MM:SS or null)
   hook_end (HH:MM:SS or null)
   video_title (string or null)
-  summary (string or null)
 EOF
 }
 
@@ -198,13 +166,6 @@ sanitize_filename_keep_spaces() {
   s="${s%"${s##*[![:space:]]}"}"
   [[ -n "$s" ]] || s="clip"
   printf '%s' "$s"
-}
-
-basename_no_ext() {
-  local p="$1"
-  local b
-  b="$(basename -- "$p")"
-  printf '%s' "${b%.*}"
 }
 
 resolve_stampper() {
@@ -271,7 +232,7 @@ auto_find_source_video_for_stamp() {
   while IFS= read -r -d '' f; do
     local base
     base="$(basename -- "$f")"
-    # Exclude clip outputs like: "STAMP {clip_01} ... .mp4"
+    # Exclude outputs like: "STAMP {clip_01} ... .mp4"
     if [[ "$base" == *" {"* ]]; then
       continue
     fi
@@ -294,24 +255,6 @@ auto_find_source_video_for_stamp() {
   die "Ambiguous source video selection (rename files or pass the source_video path explicitly)"
 }
 
-# Prefer explicit binary if you ever need it:
-#   SLICE_CLIPS_FFMPEG=/opt/homebrew/bin/ffmpeg
-FFMPEG_BIN="${SLICE_CLIPS_FFMPEG:-ffmpeg}"
-
-# ============================================================
-# Temp cleanup for per-clip concat artifacts
-# ============================================================
-TMP_FILES=()
-cleanup_tmp_files() {
-  if ((${#TMP_FILES[@]} > 0)); then
-    for f in "${TMP_FILES[@]}"; do
-      [[ -n "$f" && -e "$f" ]] && rm -f -- "$f" || true
-    done
-    TMP_FILES=()
-  fi
-}
-trap cleanup_tmp_files RETURN
-
 # ----------------------------
 # Header
 # ----------------------------
@@ -319,13 +262,12 @@ log "============================================================"
 log "slice_clips.sh started"
 log "log file   : $LOG_FILE"
 log "target fps : $TARGET_FPS"
-log "ffmpeg     : $FFMPEG_BIN"
 log "============================================================"
 
 # ============================================================
-# 1/7 Parse arguments
+# 1/6 Parse arguments
 # ============================================================
-step "1/7 Parse arguments"
+step "1/6 Parse arguments"
 
 CLI_DRY_RUN=false
 CLI_OVERWRITE=false
@@ -395,9 +337,9 @@ if [[ -n "$EXPLICIT_STAMP" ]]; then
 fi
 
 # ============================================================
-# 2/7 Resolve modes
+# 2/6 Resolve modes
 # ============================================================
-step "2/7 Resolve modes"
+step "2/6 Resolve modes"
 
 if [[ -n "${SLICE_CLIPS_DRY_RUN:-}" ]]; then
   DRY_RUN="$(normalize_bool "$SLICE_CLIPS_DRY_RUN")"
@@ -407,7 +349,7 @@ elif [[ "$CLI_DRY_RUN" == "true" ]]; then
   ok "Dry-run set via CLI flag --dry-run"
 else
   DRY_RUN=false
-  ok "Dry-run not enabled (ffmpeg will execute)"
+  ok "Dry-run not enabled"
 fi
 
 if [[ -n "${SLICE_CLIPS_OVERWRITE:-}" ]]; then
@@ -418,13 +360,13 @@ elif [[ "$CLI_OVERWRITE" == "true" ]]; then
   ok "Overwrite set via CLI flag --overwrite"
 else
   OVERWRITE=false
-  ok "Overwrite not enabled (existing outputs will be skipped)"
+  ok "Overwrite not enabled"
 fi
 
 # ============================================================
-# 3/7 Pre-flight checks
+# 3/6 Pre-flight checks
 # ============================================================
-step "3/7 Pre-flight checks"
+step "3/6 Pre-flight checks"
 
 need_cmd jq
 ok "Found dependency: jq"
@@ -432,8 +374,13 @@ ok "Found dependency: jq"
 need_cmd find
 ok "Found dependency: find"
 
-need_cmd "$FFMPEG_BIN"
-ok "Found dependency: $FFMPEG_BIN"
+# Resolve helper (must be next to this script)
+SCRIPT_DIR="$(
+  CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd
+)"
+RENDER_HELPER="$SCRIPT_DIR/slice_clip_render.sh"
+[[ -x "$RENDER_HELPER" ]] || die "Missing helper or not executable: $RENDER_HELPER (chmod +x slice_clip_render.sh)"
+ok "Render helper: $RENDER_HELPER"
 
 # Determine discovery directory
 DISCOVERY_DIR=""
@@ -452,7 +399,7 @@ if [[ -n "$SOURCE_VIDEO" ]]; then
   [[ -f "$SOURCE_VIDEO" ]] || die "Source video not found: $SOURCE_VIDEO"
   ok "Source video (explicit): $SOURCE_VIDEO"
 else
-  [[ -n "$EXPLICIT_STAMP" ]] || die "Missing source video. Provide <source_video> OR use --stamp \"YYYY-MM-DD HHH\" (stamp-first mode)."
+  [[ -n "$EXPLICIT_STAMP" ]] || die "Missing source video. Provide <source_video> OR use --stamp \"YYYY-MM-DD HHH\"."
   SOURCE_VIDEO="$(auto_find_source_video_for_stamp "$DISCOVERY_DIR" "$EXPLICIT_STAMP")"
   ok "Source video (auto): $SOURCE_VIDEO"
 fi
@@ -472,7 +419,7 @@ else
   if STAMP="$(stamp_from_filename_prefix "$SOURCE_VIDEO")"; then
     ok "Stamp parsed from filename: $STAMP"
   else
-    STAMPPER="$(resolve_stampper)" || die "Missing helper: file-created-stamp.sh (expected next to this script or in PATH)"
+    STAMPPER="$(resolve_stampper)" || die "Missing helper: file-created-stamp.sh"
     ok "Stamp helper: $STAMPPER"
     STAMP="$("$STAMPPER" "$SOURCE_VIDEO")"
     ok "Stamp from creation time: $STAMP"
@@ -492,7 +439,7 @@ fi
 ok "NDJSON file exists"
 
 # Validate NDJSON schema expected by this script
-log "Validating NDJSON objects (id/clip_start/clip_end/hook_start/hook_end/video_title per line)..."
+log "Validating NDJSON objects..."
 jq -e '
   (type == "object")
   and (.id         | type == "string")
@@ -506,73 +453,14 @@ jq -e '
 ok "NDJSON validated"
 
 total="$(jq -nR '
-  [inputs
-    | select(length > 0)
-    | fromjson
-    | select(type=="object")
-  ] | length
+  [inputs | select(length > 0) | fromjson | select(type=="object")] | length
 ' "$NDJSON_PATH")"
 ok "Clips to process: $total"
 
 # ============================================================
-# Helper: slice a segment to a file (re-encode video, copy audio)
+# 4/6 Orchestrate slicing (delegate rendering)
 # ============================================================
-slice_segment() {
-  local start="$1"
-  local end="$2"
-  local out="$3"
-
-  log "CMD: $FFMPEG_BIN -hide_banner -y -nostdin -ss \"$start\" -to \"$end\" -i \"$SOURCE_VIDEO\" ... -> \"$out\""
-
-  if [[ "$DRY_RUN" == "true" ]]; then
-    ok "Dry-run: not executing ffmpeg for segment"
-    return 0
-  fi
-
-  "$FFMPEG_BIN" -hide_banner -y -nostdin \
-    -ss "$start" -to "$end" -i "$SOURCE_VIDEO" \
-    -map 0:v:0 -map 0:a? \
-    -r "$TARGET_FPS" \
-    -c:v libx264 \
-    -pix_fmt yuv420p \
-    -profile:v main \
-    -movflags +faststart \
-    -c:a aac -b:a 192k \
-    "$out"
-}
-
-# ============================================================
-# Helper: concat two mp4 files into output (stream copy)
-# ============================================================
-concat_two_mp4() {
-  local a="$1"
-  local b="$2"
-  local out="$3"
-  local list_file="$4"
-
-  # concat demuxer requires identical codecs/params (we enforce by encoding both segments the same way)
-  {
-    printf "file '%s'\n" "$a"
-    printf "file '%s'\n" "$b"
-  } >"$list_file"
-
-  log "CMD: $FFMPEG_BIN -hide_banner -y -nostdin -f concat -safe 0 -i \"$list_file\" -c copy \"$out\""
-
-  if [[ "$DRY_RUN" == "true" ]]; then
-    ok "Dry-run: not executing ffmpeg concat"
-    return 0
-  fi
-
-  "$FFMPEG_BIN" -hide_banner -y -nostdin \
-    -f concat -safe 0 -i "$list_file" \
-    -c copy \
-    "$out"
-}
-
-# ============================================================
-# 4/7 Slice clips
-# ============================================================
-step "4/7 Slice clips"
+step "4/6 Slice clips (delegate to helper)"
 
 line_no=0
 processed=0
@@ -596,7 +484,6 @@ while IFS= read -r clip_json || [[ -n "$clip_json" ]]; do
   hook_end="$(jq -r '.hook_end // empty' <<<"$clip_json")"
 
   video_title="$(jq -r '.video_title // ""' <<<"$clip_json")"
-  summary="$(jq -r '.summary // ""' <<<"$clip_json")"
 
   processed=$((processed + 1))
 
@@ -626,42 +513,42 @@ while IFS= read -r clip_json || [[ -n "$clip_json" ]]; do
   fi
 
   log "Clip ${processed}/${total} → $out_file"
-  [[ -n "$video_title" ]] && log "  title  : $video_title"
-  [[ -n "$summary" ]] && log "  summary: (present)"
+  [[ -n "$video_title" ]] && log "  title: $video_title"
+
+  # Delegate rendering decisions to helper
+  helper_args=(
+    "--input" "$SOURCE_VIDEO"
+    "--output" "$out_file"
+    "--clip-start" "$clip_start"
+    "--clip-end" "$clip_end"
+    "--fps" "$TARGET_FPS"
+  )
 
   if [[ "$has_hook" == "true" ]]; then
-    log "  plan   : CONCAT [hook $hook_start→$hook_end] + [main $clip_start→$clip_end]"
+    helper_args+=("--hook-start" "$hook_start" "--hook-end" "$hook_end")
+    log "  plan : helper will PREPEND hook [$hook_start→$hook_end] then main [$clip_start→$clip_end]"
+  else
+    log "  plan : helper will render main [$clip_start→$clip_end]"
+  fi
 
-    # temp files in output dir (keeps paths simple for concat list quoting)
-    seg_a="$(mktemp "${INPUT_DIR}/.${STAMP}.${safe_clip_id}.hook.XXXXXX.mp4")"
-    seg_b="$(mktemp "${INPUT_DIR}/.${STAMP}.${safe_clip_id}.main.XXXXXX.mp4")"
-    list_f="$(mktemp "${INPUT_DIR}/.${STAMP}.${safe_clip_id}.concat.XXXXXX.txt")"
+  if [[ "$DRY_RUN" == "true" ]]; then
+    helper_args+=("--dry-run")
+  fi
 
-    TMP_FILES+=("$seg_a" "$seg_b" "$list_f")
-
-    slice_segment "$hook_start" "$hook_end" "$seg_a"
-    slice_segment "$clip_start" "$clip_end" "$seg_b"
-
-    concat_two_mp4 "$seg_a" "$seg_b" "$out_file" "$list_f"
-
-    # cleanup these temps eagerly (also covered by RETURN trap)
-    cleanup_tmp_files
-
-    ok "Wrote: $out_file"
+  if "$RENDER_HELPER" "${helper_args[@]}"; then
+    ok "Rendered: $out_file"
     succeeded=$((succeeded + 1))
   else
-    log "  plan   : SLICE [main $clip_start→$clip_end]"
-    slice_segment "$clip_start" "$clip_end" "$out_file"
-    ok "Wrote: $out_file"
-    succeeded=$((succeeded + 1))
+    warn "Helper failed for: $out_file"
+    failed=$((failed + 1))
   fi
 
 done <"$NDJSON_PATH"
 
 # ============================================================
-# 5/7 Summary
+# 5/6 Summary
 # ============================================================
-step "5/7 Summary"
+step "5/6 Summary"
 
 ok "NDJSON lines read : $line_no"
 ok "Clips processed   : $processed"
@@ -679,5 +566,5 @@ if [[ "$failed" -gt 0 ]]; then
   die "One or more clips failed to render (failed=$failed). See log: $LOG_FILE"
 fi
 
-step "6/7 DONE"
+step "6/6 DONE"
 log "All done."
