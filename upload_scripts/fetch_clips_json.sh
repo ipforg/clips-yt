@@ -32,19 +32,23 @@
 # Options:
 #   --strict-filename-only   Pass through to helper: stamp must come from filename.
 #   --creation-only          Pass through to helper: stamp must come from creation time.
+#   --debug                  Use n8n "webhook-test" endpoint (staging/testing).
 #   -v, --verbose            Verbose logging to stderr.
 #   -h, --help               Show help.
 #
 # Env:
 #   CURL_CLIPS_API_KEY   (required) API key for X-API-Key header
-#   N8N_CLIPS_URL        (optional) override base URL
+#   N8N_CLIPS_URL        (optional) override base URL (prod)
 #                        default: https://n8n.premrohan.net/webhook/recordings/clips/
+#   N8N_CLIPS_URL_DEBUG  (optional) override debug base URL
+#                        default: https://n8n.premrohan.net/webhook-test/recordings/clips/
 # ============================================================
 
 # ----------------------------
 # Top-level globals (minimal)
 # ----------------------------
 VERBOSE=0
+USE_DEBUG=0
 TMP_BODY=""
 TMP_OUT=""
 RESP_FILENAME=""
@@ -57,7 +61,10 @@ log() { printf '[%s] %s\n' "$(ts)" "$*" >&2; }
 step() { printf '\n[%s] %s\n' "$(ts)" "$*" >&2; }
 ok() { printf '[%s] OK: %s\n' "$(ts)" "$*" >&2; }
 warn() { printf '[%s] WARN: %s\n' "$(ts)" "$*" >&2; }
-die() { printf '[%s] ERR: %s\n' "$(ts)" "$*" >&2; exit 1; }
+die() {
+  printf '[%s] ERR: %s\n' "$(ts)" "$*" >&2
+  exit 1
+}
 vlog() { [ "$VERBOSE" = "1" ] && log "INFO: $*" || true; }
 
 cleanup() {
@@ -73,6 +80,7 @@ Usage:
 Options:
   --strict-filename-only   Stamp must come from filename (passes to helper).
   --creation-only          Stamp must come from creation time (passes to helper).
+  --debug                  Use n8n "webhook-test" endpoint (staging/testing).
   -v, --verbose            Verbose logging to stderr.
   -h, --help               Show help.
 EOF
@@ -132,8 +140,8 @@ urlencode_stamp() {
 strip_leading_tilde() {
   local s="$1"
   case "$s" in
-    "~"*) printf '%s\n' "${s#\~}" ;;
-    *)    printf '%s\n' "$s" ;;
+  "~"*) printf '%s\n' "${s#\~}" ;;
+  *) printf '%s\n' "$s" ;;
   esac
 }
 
@@ -199,6 +207,17 @@ curl_fetch_json_or_die() {
   jq -e '.data and (.data | type == "object")' "$TMP_BODY" >/dev/null 2>&1 || die "Success response missing .data object"
 }
 
+resolve_base_url() {
+  # Priority:
+  # 1) --debug flag switches to debug base (with optional env override)
+  # 2) otherwise use prod base (with optional env override)
+  if [ "$USE_DEBUG" = "1" ]; then
+    printf '%s\n' "${N8N_CLIPS_URL_DEBUG:-https://n8n.premrohan.net/webhook-test/recordings/clips/}"
+  else
+    printf '%s\n' "${N8N_CLIPS_URL:-https://n8n.premrohan.net/webhook/recordings/clips/}"
+  fi
+}
+
 main() {
   trap cleanup EXIT
 
@@ -210,31 +229,35 @@ main() {
   while [ $# -gt 0 ]; do
     arg="$1"
     case "$arg" in
-      --strict-filename-only)
-        helper_args+=("--strict-filename-only")
-        shift
-        ;;
-      --creation-only)
-        helper_args+=("--creation-only")
-        shift
-        ;;
-      -v|--verbose)
-        VERBOSE=1
-        shift
-        ;;
-      -h|--help)
-        usage
-        ;;
-      --)
-        shift
-        break
-        ;;
-      -*)
-        die "Unknown option: $arg (use --help)"
-        ;;
-      *)
-        break
-        ;;
+    --strict-filename-only)
+      helper_args+=("--strict-filename-only")
+      shift
+      ;;
+    --creation-only)
+      helper_args+=("--creation-only")
+      shift
+      ;;
+    --debug)
+      USE_DEBUG=1
+      shift
+      ;;
+    -v | --verbose)
+      VERBOSE=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      die "Unknown option: $arg (use --help)"
+      ;;
+    *)
+      break
+      ;;
     esac
   done
 
@@ -252,14 +275,18 @@ main() {
   [ -n "${CURL_CLIPS_API_KEY:-}" ] || die "CURL_CLIPS_API_KEY is not set. Define it in .env (script dir) or export it."
 
   local base_url
-  base_url="${N8N_CLIPS_URL:-https://n8n.premrohan.net/webhook/recordings/clips/}"
+  base_url="$(resolve_base_url)"
 
   local input_dir
   input_dir="$(cd -- "$(dirname -- "$mp4")" >/dev/null 2>&1 && pwd)" || die "Failed to resolve input dir"
 
   ok "Input MP4: $mp4"
   ok "Input dir: $input_dir"
-  ok "Endpoint: $base_url"
+  if [ "$USE_DEBUG" = "1" ]; then
+    ok "Endpoint: $base_url (DEBUG webook-test)"
+  else
+    ok "Endpoint: $base_url"
+  fi
   vlog "Helper args: ${helper_args[*]:-(none)}"
 
   step "2/6 Derive stamp (via helper)"
@@ -280,7 +307,7 @@ main() {
   local existing=()
   local f
   shopt -s nullglob
-  existing=( "$input_dir/$stamp [CLIPS]"*.json )
+  existing=("$input_dir/$stamp [CLIPS]"*.json)
   shopt -u nullglob
 
   if [ "${#existing[@]}" -gt 0 ]; then
@@ -331,16 +358,9 @@ main() {
 
   TMP_OUT="$(mktemp "${out_path}.tmp.XXXXXX")"
 
-  # Write ONLY the ".data" object so the file starts with:
-  # {
-  #   "clips": [
-  #     ...
-  #   ]
-  # }
-  #
+  # Write ONLY the ".data" object
   # -S: stable key ordering
-  # Default indentation is 4 spaces.
-  jq -S '.data' "$TMP_BODY" > "$TMP_OUT" || die "Failed to extract/format .data via jq"
+  jq -S '.data' "$TMP_BODY" >"$TMP_OUT" || die "Failed to extract/format .data via jq"
 
   ensure_trailing_newline "$TMP_OUT"
 
