@@ -1,38 +1,51 @@
 #!/usr/bin/env bash
-set -e
 
 # ============================================================
 # slice_clip_render.sh
 # ============================================================
-# This helper is the ONLY place that knows about ffmpeg commands.
+# Renders a clip from an input video, optionally:
+# - slicing a hook segment
+# - inserting an intro clip
+# - crossfading intro -> main
 #
-# Inputs:
-#   --hook-start HH:MM:SS   (optional)
-#   --hook-end   HH:MM:SS   (optional; required if hook-start provided)
-#   --clip-start HH:MM:SS   (required)
-#   --clip-end   HH:MM:SS   (required)
-#   --input      FILE       (required)
-#   --output     FILE       (required)
-#   --fps        INT        (optional; default 25)
-#   --dry-run              (optional)
+# Key sync principles:
+# - Always reset timestamps with setpts/asetpts (PTS-STARTPTS)
+# - Use fps filter (NOT -r) to enforce CFR safely
+# - Use aresample async to prevent audio drift
+# - Always ensure output has an audio track (silent if needed)
 #
-# Current behavior:
-# - If hook is present:
-#     segment A (hook):   fade IN (video from black, audio from silence) over 1s at segment start
-#     segment B (main):   fade OUT (video to black, audio to silence) over 1s at segment end
-#     concat A + B
-# - Else:
-#     main segment only:  fade OUT (video to black, audio to silence) over 1s at segment end
-#
-# Notes:
-# - Fade-out timing is computed as (segment_duration - 1.0s). If a segment is shorter than 1s,
-#   fade duration is clamped to the segment duration and start time to 0.
-# - If the input has no audio stream, audio fades are skipped automatically.
+# Note:
+# - Intentionally NOT using: set -e / set -u / pipefail
 # ============================================================
 
-# ----------------------------
-# Logging helpers
-# ----------------------------
+# ============================================================
+# Globals
+# ============================================================
+
+FFMPEG_BIN="${SLICE_CLIPS_FFMPEG:-ffmpeg}"
+FFPROBE_BIN="${SLICE_CLIPS_FFPROBE:-ffprobe}"
+INTRO_CLIP_PATH="${SLICE_CLIPS_INTRO_CLIP:-}"
+
+HOOK_FADE_IN_SEC="1"
+MAIN_FADE_OUT_SEC="1"
+INTRO_TO_MAIN_XFADE_SEC="1.5"
+
+HOOK_START=""
+HOOK_END=""
+CLIP_START=""
+CLIP_END=""
+INPUT=""
+OUTPUT=""
+FPS="25"
+DRY_RUN=false
+HAS_AUDIO=false
+
+TMP_FILES=()
+
+# ============================================================
+# Logging + utils
+# ============================================================
+
 ts() { date +'%F %T'; }
 log() { printf '[%s] %s\n' "$(ts)" "$*" >&2; }
 die() {
@@ -44,322 +57,335 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
 }
 
-is_hhmmss() { [[ "$1" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]]; }
-
-# Prefer explicit binary if you ever need it:
-#   SLICE_CLIPS_FFMPEG=/opt/homebrew/bin/ffmpeg
-FFMPEG_BIN="${SLICE_CLIPS_FFMPEG:-ffmpeg}"
-FFPROBE_BIN="${SLICE_CLIPS_FFPROBE:-ffprobe}"
-
-# ----------------------------
-# Args
-# ----------------------------
-HOOK_START=""
-HOOK_END=""
-CLIP_START=""
-CLIP_END=""
-INPUT=""
-OUTPUT=""
-FPS="25"
-DRY_RUN=false
-
-usage() {
-  cat >&2 <<'EOF'
-Usage:
-  slice_clip_render.sh --input IN.mp4 --output OUT.mp4 --clip-start HH:MM:SS --clip-end HH:MM:SS \
-    [--hook-start HH:MM:SS --hook-end HH:MM:SS] [--fps 25] [--dry-run]
-EOF
-  exit 2
+is_hhmmss() {
+  [[ "$1" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] || return 1
 }
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-  --hook-start)
-    shift
-    [[ $# -gt 0 ]] || usage
-    HOOK_START="$1"
-    shift
-    ;;
-  --hook-end)
-    shift
-    [[ $# -gt 0 ]] || usage
-    HOOK_END="$1"
-    shift
-    ;;
-  --clip-start)
-    shift
-    [[ $# -gt 0 ]] || usage
-    CLIP_START="$1"
-    shift
-    ;;
-  --clip-end)
-    shift
-    [[ $# -gt 0 ]] || usage
-    CLIP_END="$1"
-    shift
-    ;;
-  --input)
-    shift
-    [[ $# -gt 0 ]] || usage
-    INPUT="$1"
-    shift
-    ;;
-  --output)
-    shift
-    [[ $# -gt 0 ]] || usage
-    OUTPUT="$1"
-    shift
-    ;;
-  --fps)
-    shift
-    [[ $# -gt 0 ]] || usage
-    FPS="$1"
-    shift
-    ;;
-  --dry-run)
-    DRY_RUN=true
-    shift
-    ;;
-  -h | --help) usage ;;
-  *) die "Unknown arg: $1" ;;
-  esac
-done
-
-[[ -n "$CLIP_START" && -n "$CLIP_END" && -n "$INPUT" && -n "$OUTPUT" ]] || usage
-
-# Validate deps + inputs
-need_cmd "$FFMPEG_BIN"
-need_cmd "$FFPROBE_BIN"
-[[ -f "$INPUT" ]] || die "Input not found: $INPUT"
-
-is_hhmmss "$CLIP_START" || die "Invalid --clip-start '$CLIP_START' (expected HH:MM:SS)"
-is_hhmmss "$CLIP_END" || die "Invalid --clip-end '$CLIP_END' (expected HH:MM:SS)"
-
-has_hook=false
-if [[ -n "${HOOK_START:-}" || -n "${HOOK_END:-}" ]]; then
-  [[ -n "${HOOK_START:-}" ]] || die "hook_end present but hook_start missing"
-  [[ -n "${HOOK_END:-}" ]] || die "hook_start present but hook_end missing"
-  is_hhmmss "$HOOK_START" || die "Invalid --hook-start '$HOOK_START' (expected HH:MM:SS)"
-  is_hhmmss "$HOOK_END" || die "Invalid --hook-end '$HOOK_END' (expected HH:MM:SS)"
-  has_hook=true
-fi
-
-# Detect if input has audio (so filters don't fail on silent videos)
-HAS_AUDIO=false
-if "$FFPROBE_BIN" -v error -select_streams a:0 -show_entries stream=index -of csv=p=0 "$INPUT" >/dev/null 2>&1; then
-  HAS_AUDIO=true
-fi
-
-# ----------------------------
-# Temp files
-# ----------------------------
-TMP_FILES=()
 cleanup() {
-  if ((${#TMP_FILES[@]} > 0)); then
-    for f in "${TMP_FILES[@]}"; do
-      [[ -n "$f" && -e "$f" ]] && rm -f -- "$f" || true
-    done
-  fi
+  for f in "${TMP_FILES[@]}"; do
+    [[ -n "$f" && -e "$f" ]] && rm -f -- "$f"
+  done
 }
-trap cleanup EXIT
 
-# ----------------------------
-# Time helpers
-# ----------------------------
 hhmmss_to_seconds() {
   local t="$1"
-  local hh mm ss
-  IFS=':' read -r hh mm ss <<<"$t"
-  # remove any leading zeros safely
-  hh=$((10#$hh))
-  mm=$((10#$mm))
-  ss=$((10#$ss))
-  echo $((hh * 3600 + mm * 60 + ss))
+  local hh rest mm ss
+
+  hh="${t%%:*}"
+  rest="${t#*:}"
+  mm="${rest%%:*}"
+  ss="${rest#*:}"
+
+  echo $((10#$hh * 3600 + 10#$mm * 60 + 10#$ss))
 }
 
-# Compute fade-out start and duration (clamp for short segments)
-# Args: duration_seconds fade_len_seconds
-# Echoes: "<fade_start> <fade_len>"
 compute_fadeout_params() {
   local dur="$1"
   local fade_len="$2"
-
-  # If segment shorter than fade_len, clamp
   if ((dur <= 0)); then
     echo "0 0"
-    return 0
+    return
   fi
-
   if ((dur < fade_len)); then
     echo "0 $dur"
-    return 0
+    return
   fi
-
   echo "$((dur - fade_len)) $fade_len"
 }
 
-# ----------------------------
-# Render helpers
-# ----------------------------
+probe_duration_seconds() {
+  "$FFPROBE_BIN" -v error \
+    -show_entries format=duration \
+    -of default=nw=1:nk=1 "$1" 2>/dev/null
+}
+
+file_has_audio() {
+  "$FFPROBE_BIN" -v error -select_streams a:0 \
+    -show_entries stream=index -of csv=p=0 "$1" >/dev/null 2>&1
+}
+
+# ============================================================
+# Argument parsing
+# ============================================================
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    --hook-start)
+      shift
+      HOOK_START="$1"
+      shift
+      ;;
+    --hook-end)
+      shift
+      HOOK_END="$1"
+      shift
+      ;;
+    --clip-start)
+      shift
+      CLIP_START="$1"
+      shift
+      ;;
+    --clip-end)
+      shift
+      CLIP_END="$1"
+      shift
+      ;;
+    --input)
+      shift
+      INPUT="$1"
+      shift
+      ;;
+    --output)
+      shift
+      OUTPUT="$1"
+      shift
+      ;;
+    --fps)
+      shift
+      FPS="$1"
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    *) die "Unknown arg: $1" ;;
+    esac
+  done
+}
+
+validate_inputs() {
+  [[ -n "$CLIP_START" && -n "$CLIP_END" && -n "$INPUT" && -n "$OUTPUT" ]] ||
+    die "Missing required arguments"
+
+  [[ -n "$INTRO_CLIP_PATH" ]] ||
+    die "SLICE_CLIPS_INTRO_CLIP is required but not set"
+
+  [[ -f "$INTRO_CLIP_PATH" ]] ||
+    die "SLICE_CLIPS_INTRO_CLIP file not found: $INTRO_CLIP_PATH"
+
+  [[ -f "$INPUT" ]] || die "Input not found: $INPUT"
+
+  is_hhmmss "$CLIP_START" || die "Invalid clip-start"
+  is_hhmmss "$CLIP_END" || die "Invalid clip-end"
+
+  if [[ -n "$HOOK_START" || -n "$HOOK_END" ]]; then
+    [[ -n "$HOOK_START" && -n "$HOOK_END" ]] || die "Hook start/end mismatch"
+    is_hhmmss "$HOOK_START" || die "Invalid hook-start"
+    is_hhmmss "$HOOK_END" || die "Invalid hook-end"
+  fi
+
+  [[ "$FPS" =~ ^[0-9]+$ ]] || die "Invalid fps: $FPS"
+}
+
+detect_audio() {
+  if "$FFPROBE_BIN" -v error -select_streams a:0 \
+    -show_entries stream=index -of csv=p=0 "$INPUT" >/dev/null 2>&1; then
+    HAS_AUDIO=true
+  else
+    HAS_AUDIO=false
+  fi
+}
+
+# ============================================================
+# Rendering primitives
+# ============================================================
+
 slice_segment_with_fades() {
   local start="$1"
   local end="$2"
   local out="$3"
-  local apply_fade_in="$4"  # "true"/"false"
-  local apply_fade_out="$5" # "true"/"false"
+  local fade_in="$4"
+  local fade_out="$5"
 
   local start_s end_s dur_s
-  start_s="$(hhmmss_to_seconds "$start")"
-  end_s="$(hhmmss_to_seconds "$end")"
-
-  if ((end_s <= start_s)); then
-    die "Invalid segment range: $start -> $end (end must be after start)"
-  fi
-
+  start_s=$(hhmmss_to_seconds "$start")
+  end_s=$(hhmmss_to_seconds "$end")
   dur_s=$((end_s - start_s))
+  ((dur_s > 0)) || die "Invalid segment duration (start=$start end=$end)"
 
-  # Fade settings (seconds)
-  local FADE_LEN=1
+  # Build per-stream filters.
+  # Always:
+  # - reset timestamps (PTS-STARTPTS)
+  # - enforce CFR via fps filter
+  local vf="setpts=PTS-STARTPTS"
+  local af="asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
 
-  # Build video filters
-  local vf=""
-  if [[ "$apply_fade_in" == "true" ]]; then
-    vf="${vf}fade=t=in:st=0:d=${FADE_LEN},"
+  if [[ "$fade_in" == "true" ]]; then
+    vf+=",fade=t=in:st=0:d=${HOOK_FADE_IN_SEC}"
+    af+=",afade=t=in:st=0:d=${HOOK_FADE_IN_SEC}"
   fi
-  if [[ "$apply_fade_out" == "true" ]]; then
-    read -r fo_st fo_len < <(compute_fadeout_params "$dur_s" "$FADE_LEN")
-    if [[ "$fo_len" != "0" ]]; then
-      vf="${vf}fade=t=out:st=${fo_st}:d=${fo_len},"
+
+  if [[ "$fade_out" == "true" ]]; then
+    local st len
+    read -r st len < <(compute_fadeout_params "$dur_s" "$MAIN_FADE_OUT_SEC")
+    if [[ "$len" != "0" ]]; then
+      vf+=",fade=t=out:st=${st}:d=${len}"
+      af+=",afade=t=out:st=${st}:d=${len}"
     fi
   fi
-  # remove trailing comma if present
-  vf="${vf%,}"
 
-  # Build audio filters (only if audio exists)
-  local af=""
+  # Apply fps conversion at the end of the video chain
+  vf+=",fps=${FPS}"
+
+  [[ "$DRY_RUN" == "true" ]] && return 0
+
+  # Always ensure an audio stream exists:
+  # - if input has audio: filter it
+  # - else: generate silent audio and filter it
   if [[ "$HAS_AUDIO" == "true" ]]; then
-    if [[ "$apply_fade_in" == "true" ]]; then
-      af="${af}afade=t=in:st=0:d=${FADE_LEN},"
-    fi
-    if [[ "$apply_fade_out" == "true" ]]; then
-      read -r afo_st afo_len < <(compute_fadeout_params "$dur_s" "$FADE_LEN")
-      if [[ "$afo_len" != "0" ]]; then
-        af="${af}afade=t=out:st=${afo_st}:d=${afo_len},"
-      fi
-    fi
-    af="${af%,}"
-  fi
-
-  log "ffmpeg segment: $start → $end (dur=${dur_s}s) fade_in=$apply_fade_in fade_out=$apply_fade_out audio=$HAS_AUDIO"
-  if [[ -n "$vf" ]]; then log "  vf: $vf"; fi
-  if [[ -n "$af" ]]; then log "  af: $af"; fi
-
-  if [[ "$DRY_RUN" == "true" ]]; then
-    log "CMD (dry-run): $FFMPEG_BIN -hide_banner -y -nostdin -ss \"$start\" -to \"$end\" -i \"$INPUT\" [filters...] -> \"$out\""
-    return 0
-  fi
-
-  if [[ -n "$vf" || -n "$af" ]]; then
-    # Use filter_complex so we can safely map filtered streams, and handle optional audio
-    if [[ "$HAS_AUDIO" == "true" ]]; then
-      "$FFMPEG_BIN" -hide_banner -y -nostdin \
-        -ss "$start" -to "$end" -i "$INPUT" \
-        -filter_complex "[0:v]${vf}[v];[0:a]${af}[a]" \
-        -map "[v]" -map "[a]" \
-        -r "$FPS" \
-        -c:v libx264 \
-        -pix_fmt yuv420p \
-        -profile:v main \
-        -movflags +faststart \
-        -c:a aac -b:a 192k \
-        "$out"
-    else
-      "$FFMPEG_BIN" -hide_banner -y -nostdin \
-        -ss "$start" -to "$end" -i "$INPUT" \
-        -filter_complex "[0:v]${vf}[v]" \
-        -map "[v]" \
-        -r "$FPS" \
-        -c:v libx264 \
-        -pix_fmt yuv420p \
-        -profile:v main \
-        -movflags +faststart \
-        "$out"
-    fi
+    "$FFMPEG_BIN" -y -hide_banner -nostdin \
+      -ss "$start" -to "$end" -i "$INPUT" \
+      -filter_complex "[0:v]${vf}[v];[0:a]${af}[a]" \
+      -map "[v]" -map "[a]" \
+      -c:v libx264 -pix_fmt yuv420p \
+      -c:a aac -b:a 192k -ar 48000 \
+      "$out" || return 1
   else
-    # No fades requested; still encode consistently for concat
-    if [[ "$HAS_AUDIO" == "true" ]]; then
-      "$FFMPEG_BIN" -hide_banner -y -nostdin \
-        -ss "$start" -to "$end" -i "$INPUT" \
-        -map 0:v:0 -map 0:a? \
-        -r "$FPS" \
-        -c:v libx264 \
-        -pix_fmt yuv420p \
-        -profile:v main \
-        -movflags +faststart \
-        -c:a aac -b:a 192k \
-        "$out"
-    else
-      "$FFMPEG_BIN" -hide_banner -y -nostdin \
-        -ss "$start" -to "$end" -i "$INPUT" \
-        -map 0:v:0 \
-        -r "$FPS" \
-        -c:v libx264 \
-        -pix_fmt yuv420p \
-        -profile:v main \
-        -movflags +faststart \
-        "$out"
-    fi
+    "$FFMPEG_BIN" -y -hide_banner -nostdin \
+      -ss "$start" -to "$end" -i "$INPUT" \
+      -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=48000" \
+      -filter_complex "[0:v]${vf}[v];[1:a]${af}[a]" \
+      -map "[v]" -map "[a]" \
+      -c:v libx264 -pix_fmt yuv420p \
+      -c:a aac -b:a 192k -ar 48000 \
+      "$out" || return 1
   fi
 }
 
-concat_two_mp4() {
+render_intro_silent() {
+  local out="$1"
+
+  [[ "$DRY_RUN" == "true" ]] && return 0
+
+  # Normalize intro to:
+  # - CFR video
+  # - stable silent audio starting at t=0
+  "$FFMPEG_BIN" -y -hide_banner -nostdin \
+    -i "$INTRO_CLIP_PATH" \
+    -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=48000" \
+    -filter_complex \
+    "[0:v]setpts=PTS-STARTPTS,fps=${FPS}[v]; \
+       [1:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a]" \
+    -map "[v]" -map "[a]" \
+    -shortest \
+    -c:v libx264 -pix_fmt yuv420p \
+    -c:a aac -b:a 192k -ar 48000 \
+    "$out" || return 1
+}
+
+hard_concat_two() {
   local a="$1"
   local b="$2"
   local out="$3"
-  local list_file="$4"
 
-  {
-    printf "file '%s'\n" "$a"
-    printf "file '%s'\n" "$b"
-  } >"$list_file"
+  local list
+  list="$(mktemp)" || return 1
+  TMP_FILES+=("$list")
 
-  log "ffmpeg concat: [$a] + [$b] -> $out"
-  log "CMD: $FFMPEG_BIN -hide_banner -y -nostdin -f concat -safe 0 -i \"$list_file\" -c copy \"$out\""
+  printf "file '%s'\nfile '%s'\n" "$a" "$b" >"$list"
 
-  if [[ "$DRY_RUN" == "true" ]]; then
-    return 0
-  fi
+  [[ "$DRY_RUN" == "true" ]] && return 0
 
-  "$FFMPEG_BIN" -hide_banner -y -nostdin \
-    -f concat -safe 0 -i "$list_file" \
-    -c copy \
-    "$out"
+  # Re-encode to avoid concat demuxer edge cases (timestamp discontinuities)
+  "$FFMPEG_BIN" -y -hide_banner -nostdin \
+    -f concat -safe 0 -i "$list" \
+    -c:v libx264 -pix_fmt yuv420p \
+    -c:a aac -b:a 192k -ar 48000 \
+    "$out" || return 1
 }
 
-# ----------------------------
-# Execute plan
-# ----------------------------
-if [[ "$has_hook" == "true" ]]; then
-  # Create temp segment outputs next to final output (keeps paths simple)
-  out_dir="$(cd -- "$(dirname -- "$OUTPUT")" >/dev/null 2>&1 && pwd)"
+crossfade_two() {
+  local a="$1"
+  local b="$2"
+  local out="$3"
+
+  local dur_a
+  dur_a=$(probe_duration_seconds "$a") || return 1
+
+  local offset
+  offset=$(awk -v da="$dur_a" -v d="$INTRO_TO_MAIN_XFADE_SEC" \
+    'BEGIN {o=da-d; if(o<0)o=0; printf("%.6f", o)}')
+
+  [[ "$DRY_RUN" == "true" ]] && return 0
+
+  local a_has_audio=false
+  local b_has_audio=false
+  if file_has_audio "$a"; then a_has_audio=true; fi
+  if file_has_audio "$b"; then b_has_audio=true; fi
+
+  if [[ "$a_has_audio" == "true" && "$b_has_audio" == "true" ]]; then
+    "$FFMPEG_BIN" -y -hide_banner -nostdin \
+      -i "$a" -i "$b" \
+      -filter_complex \
+      "[0:v]setpts=PTS-STARTPTS[v0]; \
+         [1:v]setpts=PTS-STARTPTS[v1]; \
+         [0:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a0]; \
+         [1:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a1]; \
+         [v0][v1]xfade=transition=fade:duration=${INTRO_TO_MAIN_XFADE_SEC}:offset=${offset},fps=${FPS}[v]; \
+         [a0][a1]acrossfade=d=${INTRO_TO_MAIN_XFADE_SEC}[a]" \
+      -map "[v]" -map "[a]" \
+      -c:v libx264 -pix_fmt yuv420p \
+      -c:a aac -b:a 192k -ar 48000 \
+      "$out" || return 1
+  else
+    # Video-only fallback (shouldn't happen with our pipeline, but keep it safe)
+    "$FFMPEG_BIN" -y -hide_banner -nostdin \
+      -i "$a" -i "$b" \
+      -filter_complex \
+      "[0:v]setpts=PTS-STARTPTS[v0]; \
+         [1:v]setpts=PTS-STARTPTS[v1]; \
+         [v0][v1]xfade=transition=fade:duration=${INTRO_TO_MAIN_XFADE_SEC}:offset=${offset},fps=${FPS}[v]" \
+      -map "[v]" \
+      -c:v libx264 -pix_fmt yuv420p \
+      "$out" || return 1
+  fi
+}
+
+# ============================================================
+# Main
+# ============================================================
+
+main() {
+  trap cleanup EXIT
+
+  parse_args "$@"
+  validate_inputs
+  need_cmd "$FFMPEG_BIN"
+  need_cmd "$FFPROBE_BIN"
+  detect_audio
+
+  local out_dir base
+  out_dir="$(cd -- "$(dirname -- "$OUTPUT")" && pwd)" || die "Failed to resolve output dir"
   base="$(basename -- "$OUTPUT")"
 
-  seg_a="$(mktemp "${out_dir}/.${base}.hook.XXXXXX.mp4")"
-  seg_b="$(mktemp "${out_dir}/.${base}.main.XXXXXX.mp4")"
-  list_f="$(mktemp "${out_dir}/.${base}.concat.XXXXXX.txt")"
-  TMP_FILES+=("$seg_a" "$seg_b" "$list_f")
+  if [[ -n "$HOOK_START" ]]; then
+    local hook_tmp intro_tmp main_tmp hi_tmp final_tmp
+    hook_tmp="$(mktemp "${out_dir}/.${base}.hook.XXXXXX.mp4")" || die "mktemp failed"
+    intro_tmp="$(mktemp "${out_dir}/.${base}.intro.XXXXXX.mp4")" || die "mktemp failed"
+    main_tmp="$(mktemp "${out_dir}/.${base}.main.XXXXXX.mp4")" || die "mktemp failed"
+    hi_tmp="$(mktemp "${out_dir}/.${base}.hook_intro.XXXXXX.mp4")" || die "mktemp failed"
+    final_tmp="$(mktemp "${out_dir}/.${base}.final.XXXXXX.mp4")" || die "mktemp failed"
+    TMP_FILES+=("$hook_tmp" "$intro_tmp" "$main_tmp" "$hi_tmp" "$final_tmp")
 
-  # Prepend hook (fade IN at start of hook)
-  slice_segment_with_fades "$HOOK_START" "$HOOK_END" "$seg_a" "true" "false"
+    slice_segment_with_fades "$HOOK_START" "$HOOK_END" "$hook_tmp" "true" "false" || die "Hook slice failed"
+    render_intro_silent "$intro_tmp" || die "Intro render failed"
+    slice_segment_with_fades "$CLIP_START" "$CLIP_END" "$main_tmp" "false" "true" || die "Main slice failed"
 
-  # Main long clip (fade OUT at end of long clip)
-  slice_segment_with_fades "$CLIP_START" "$CLIP_END" "$seg_b" "false" "true"
+    hard_concat_two "$hook_tmp" "$intro_tmp" "$hi_tmp" || die "Hook→Intro concat failed"
+    crossfade_two "$hi_tmp" "$main_tmp" "$final_tmp" || die "Intro→Main crossfade failed"
 
-  # Concat two already-encoded segments
-  concat_two_mp4 "$seg_a" "$seg_b" "$OUTPUT" "$list_f"
-else
-  # No hook: only apply fade OUT at end of long clip
-  slice_segment_with_fades "$CLIP_START" "$CLIP_END" "$OUTPUT" "false" "true"
-fi
+    if [[ "$DRY_RUN" == "false" ]]; then
+      mv -f -- "$final_tmp" "$OUTPUT" || die "Failed to move final output into place"
+    fi
+  else
+    # No hook path: just slice main (with fades and stable audio)
+    slice_segment_with_fades "$CLIP_START" "$CLIP_END" "$OUTPUT" "false" "true" ||
+      die "Main slice failed"
+  fi
 
-log "OK: Render complete -> $OUTPUT"
+  log "OK: Render complete -> $OUTPUT"
+}
+
+main "$@"
