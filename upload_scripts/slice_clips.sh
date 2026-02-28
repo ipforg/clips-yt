@@ -325,12 +325,14 @@ parse_args() {
     esac
   done
 
-  if [[ $# -gt 1 ]]; then
-    usage
-    exit 2
-  fi
-  if [[ $# -eq 1 ]]; then
-    SOURCE_VIDEO="$1"
+  # IMPORTANT:
+  # Support unquoted source video paths with spaces by re-joining any remaining args.
+  # Example (works):
+  #   ./slice_clips.sh /path/to/My Video File.mp4
+  #
+  # Shell splits it into multiple args; we join them back into one path.
+  if [[ $# -ge 1 ]]; then
+    SOURCE_VIDEO="$*"
   fi
 
   if [[ -n "$EXPLICIT_STAMP" ]]; then
