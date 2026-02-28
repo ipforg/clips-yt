@@ -7,11 +7,27 @@
 #   - fade_clip.sh
 #   - crossfade_clips.sh
 #
-# Hard pipeline order:
-#   1) Slice (with buffers)
-#   2) Fade (hook in / main out)
-#   3) Concat hook + intro
-#   4) Crossfade intro -> main
+# Pipelines:
+#
+# A) Main-only (no hook):
+#   1) Slice main (with buffers)
+#   2) Fade-out main
+#
+# B) Hook + (optional intro) + main:
+#   1) Slice hook (with buffers)
+#   2) Slice main (with buffers)
+#   3) Fade-in hook
+#   4) Fade-out main
+#   5) If intro included:
+#        - Normalize intro
+#        - Concat (hook_faded + intro_norm)
+#        - Crossfade (hook_intro -> main_faded)
+#      Else:
+#        - Crossfade (hook_faded -> main_faded)
+#
+# Temp file strategy:
+#   - Default: mktemp -d under /tmp (cleaned up by this script on exit)
+#   - --keep-tmp: write temps to a folder next to this script (preserved for inspection)
 #
 
 # ============================================================
@@ -37,7 +53,7 @@ INTRO_TO_MAIN_XFADE_SEC="1.5"
 HOOK_START_BUFFER_SEC="0"
 HOOK_END_BUFFER_SEC="0"
 CLIP_START_BUFFER_SEC="0"
-CLIP_END_BUFFER_SEC="0"   # ✅ NEW
+CLIP_END_BUFFER_SEC="0"
 
 HOOK_START=""
 HOOK_END=""
@@ -46,7 +62,10 @@ CLIP_END=""
 INPUT=""
 OUTPUT=""
 
-TMP_FILES=()
+KEEP_TMP=false
+TMP_DIR=""
+
+NO_INTRO=false
 
 # ============================================================
 # Logging / utils
@@ -62,17 +81,30 @@ is_hhmmss() { [[ "$1" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]]; }
 is_int() { [[ "$1" =~ ^[0-9]+$ ]]; }
 is_number() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
 
-cleanup() {
-  for f in "${TMP_FILES[@]}"; do
-    [[ -n "$f" && -e "$f" ]] && rm -f -- "$f"
-  done
+create_tmp_dir() {
+  if [[ "$KEEP_TMP" == "true" ]]; then
+    local stamp
+    stamp="$(date +'%Y%m%d_%H%M%S')"
+    TMP_DIR="${SCRIPT_DIR}/.slice_clip_render_tmp_${stamp}"
+    mkdir -p "$TMP_DIR" || die "Failed to create temp dir: $TMP_DIR"
+    log "KEEP_TMP enabled — writing temp files to: $TMP_DIR"
+  else
+    TMP_DIR="$(mktemp -d)" || die "Failed to create temp dir"
+  fi
 }
 
-mk_tmp_mp4() {
-  local out_dir="$1"
-  local base="$2"
-  local tag="$3"
-  mktemp "${out_dir}/.${base}.${tag}.XXXXXX.mp4"
+cleanup() {
+  if [[ "$KEEP_TMP" == "false" ]]; then
+    [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf -- "$TMP_DIR"
+  else
+    [[ -n "$TMP_DIR" ]] && log "Temp dir preserved at: $TMP_DIR"
+  fi
+}
+
+tmp_mp4() {
+  # tmp_mp4 tag -> $TMP_DIR/tag.mp4
+  local tag="$1"
+  printf '%s/%s.mp4\n' "$TMP_DIR" "$tag"
 }
 
 # ============================================================
@@ -94,6 +126,8 @@ Optional hook:
 Options:
   --fps INT
   --dry-run
+  --keep-tmp
+  --no-intro                 (skip intro even if SLICE_CLIPS_INTRO_CLIP is set)
 
   --hook-fade-in-sec SECONDS
   --main-fade-out-sec SECONDS
@@ -102,10 +136,12 @@ Options:
   --hook-start-buffer SECONDS
   --hook-end-buffer SECONDS
   --clip-start-buffer SECONDS
-  --clip-end-buffer SECONDS   # ✅ NEW
+  --clip-end-buffer SECONDS
 
 Env:
-  SLICE_CLIPS_INTRO_CLIP required if hook is used
+  SLICE_CLIPS_INTRO_CLIP
+    - If empty: no intro; hook crossfades directly into main
+    - If non-empty and file missing: error
 EOF
 }
 
@@ -120,6 +156,8 @@ parse_args() {
       --output) shift; OUTPUT="$1"; shift ;;
       --fps) shift; FPS="$1"; shift ;;
       --dry-run) DRY_RUN=true; shift ;;
+      --keep-tmp) KEEP_TMP=true; shift ;;
+      --no-intro) NO_INTRO=true; shift ;;
 
       --hook-fade-in-sec) shift; HOOK_FADE_IN_SEC="$1"; shift ;;
       --main-fade-out-sec) shift; MAIN_FADE_OUT_SEC="$1"; shift ;;
@@ -128,12 +166,24 @@ parse_args() {
       --hook-start-buffer) shift; HOOK_START_BUFFER_SEC="$1"; shift ;;
       --hook-end-buffer) shift; HOOK_END_BUFFER_SEC="$1"; shift ;;
       --clip-start-buffer) shift; CLIP_START_BUFFER_SEC="$1"; shift ;;
-      --clip-end-buffer) shift; CLIP_END_BUFFER_SEC="$1"; shift ;;   # ✅ NEW
+      --clip-end-buffer) shift; CLIP_END_BUFFER_SEC="$1"; shift ;;
 
       -h|--help) usage; exit 0 ;;
       *) usage; die "Unknown arg: $1" ;;
     esac
   done
+}
+
+should_include_intro() {
+  # true iff:
+  # - hook flow is active
+  # - NO_INTRO=false
+  # - INTRO_CLIP_PATH is non-empty
+  # - and file exists
+  [[ "$NO_INTRO" == "false" ]] || return 1
+  [[ -n "$INTRO_CLIP_PATH" ]] || return 1
+  [[ -f "$INTRO_CLIP_PATH" ]] || die "Intro clip not found: $INTRO_CLIP_PATH"
+  return 0
 }
 
 validate_inputs() {
@@ -146,20 +196,34 @@ validate_inputs() {
   is_hhmmss "$CLIP_END" || die "Invalid clip-end"
   is_int "$FPS" || die "Invalid fps"
 
+  is_number "$HOOK_FADE_IN_SEC" || die "Invalid hook-fade-in-sec"
+  is_number "$MAIN_FADE_OUT_SEC" || die "Invalid main-fade-out-sec"
+  is_number "$INTRO_TO_MAIN_XFADE_SEC" || die "Invalid intro-xfade-sec"
+
   is_number "$HOOK_START_BUFFER_SEC" || die "Invalid hook-start-buffer"
   is_number "$HOOK_END_BUFFER_SEC" || die "Invalid hook-end-buffer"
   is_number "$CLIP_START_BUFFER_SEC" || die "Invalid clip-start-buffer"
-  is_number "$CLIP_END_BUFFER_SEC" || die "Invalid clip-end-buffer"   # ✅ NEW
+  is_number "$CLIP_END_BUFFER_SEC" || die "Invalid clip-end-buffer"
 
   if [[ -n "$HOOK_START" || -n "$HOOK_END" ]]; then
     [[ -n "$HOOK_START" && -n "$HOOK_END" ]] || die "Hook start/end mismatch"
-    [[ -n "$INTRO_CLIP_PATH" ]] || die "SLICE_CLIPS_INTRO_CLIP required"
-    [[ -f "$INTRO_CLIP_PATH" ]] || die "Intro clip not found"
+    is_hhmmss "$HOOK_START" || die "Invalid hook-start"
+    is_hhmmss "$HOOK_END" || die "Invalid hook-end"
+
+    # New requirement:
+    # - Empty intro is allowed (hook crossfades directly into main)
+    # - Non-empty but missing is an error (even if --no-intro isn't set, because env points to a file)
+    if [[ -n "$INTRO_CLIP_PATH" && ! -f "$INTRO_CLIP_PATH" ]]; then
+      die "Intro clip not found: $INTRO_CLIP_PATH"
+    fi
   fi
 
   [[ -x "$SLICE_SCRIPT" ]] || die "slice_segment.sh missing"
   [[ -x "$FADE_SCRIPT" ]] || die "fade_clip.sh missing"
   [[ -x "$XFADE_SCRIPT" ]] || die "crossfade_clips.sh missing"
+
+  need_cmd "$FFMPEG_BIN"
+  need_cmd "$FFPROBE_BIN"
 }
 
 # ============================================================
@@ -190,11 +254,10 @@ fade_out_clip() {
 }
 
 hard_concat_two() {
-  local list
-  list="$(mktemp)" || return 1
-  TMP_FILES+=("$list")
+  local a="$1" b="$2" out="$3"
+  local list="$TMP_DIR/concat_list.txt"
 
-  printf "file '%s'\nfile '%s'\n" "$1" "$2" >"$list"
+  printf "file '%s'\nfile '%s'\n" "$a" "$b" >"$list"
 
   [[ "$DRY_RUN" == "true" ]] && return 0
 
@@ -202,10 +265,11 @@ hard_concat_two() {
     -f concat -safe 0 -i "$list" \
     -c:v libx264 -pix_fmt yuv420p \
     -c:a aac -b:a 192k -ar 48000 \
-    "$3" || return 1
+    "$out" || return 1
 }
 
-crossfade_intro_to_main() {
+crossfade_two() {
+  # Crossfade A -> B (symmetric xfade/acrossfade), duration = INTRO_TO_MAIN_XFADE_SEC
   "$XFADE_SCRIPT" \
     --a "$1" \
     --b "$2" \
@@ -215,69 +279,83 @@ crossfade_intro_to_main() {
     $([[ "$DRY_RUN" == "true" ]] && echo "--dry-run") || return 1
 }
 
+normalize_intro() {
+  local out="$1"
+
+  [[ "$DRY_RUN" == "true" ]] && return 0
+
+  "$FFMPEG_BIN" -y -hide_banner -nostdin \
+    -i "$INTRO_CLIP_PATH" \
+    -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=48000" \
+    -filter_complex \
+      "[0:v]setpts=PTS-STARTPTS,fps=${FPS}[v];[1:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a]" \
+    -map "[v]" -map "[a]" -shortest \
+    -c:v libx264 -pix_fmt yuv420p \
+    -c:a aac -b:a 192k -ar 48000 \
+    "$out" || return 1
+}
+
 # ============================================================
 # Flows
 # ============================================================
 
 render_main_only() {
-  local out_dir base
-  out_dir="$(cd -- "$(dirname -- "$OUTPUT")" && pwd)" || die "Bad output dir"
-  base="$(basename -- "$OUTPUT")"
-
   local main_raw main_faded
-  main_raw="$(mk_tmp_mp4 "$out_dir" "$base" "main_raw")"
-  main_faded="$(mk_tmp_mp4 "$out_dir" "$base" "main_faded")"
-  TMP_FILES+=("$main_raw" "$main_faded")
+  main_raw="$(tmp_mp4 main_raw)"
+  main_faded="$(tmp_mp4 main_faded)"
 
-  # ✅ clip-end-buffer applied here
   slice_with_buffers "$CLIP_START" "$CLIP_END" "$CLIP_START_BUFFER_SEC" "$CLIP_END_BUFFER_SEC" "$main_raw" || die "Main slice failed"
-
   fade_out_clip "$main_raw" "$main_faded" "$MAIN_FADE_OUT_SEC" || die "Main fade-out failed"
 
-  [[ "$DRY_RUN" == "false" ]] && mv -f "$main_faded" "$OUTPUT"
+  [[ "$DRY_RUN" == "false" ]] && mv -f -- "$main_faded" "$OUTPUT"
 }
 
-render_hook_intro_main() {
-  local out_dir base
-  out_dir="$(cd -- "$(dirname -- "$OUTPUT")" && pwd)" || die "Bad output dir"
-  base="$(basename -- "$OUTPUT")"
+render_hook_and_main_only() {
+  # Hook + Main format:
+  # - Slice hook with buffers
+  # - Slice main with buffers
+  # - Fade in sliced hook
+  # - Fade out sliced main
+  # - Crossfade hook -> main
+  local hook_raw hook_faded main_raw main_faded final_tmp
+  hook_raw="$(tmp_mp4 hook_raw)"
+  hook_faded="$(tmp_mp4 hook_faded)"
+  main_raw="$(tmp_mp4 main_raw)"
+  main_faded="$(tmp_mp4 main_faded)"
+  final_tmp="$(tmp_mp4 final)"
 
-  local hook_raw hook_faded intro_norm main_raw main_faded hook_intro final_tmp
-  hook_raw="$(mk_tmp_mp4 "$out_dir" "$base" "hook_raw")"
-  hook_faded="$(mk_tmp_mp4 "$out_dir" "$base" "hook_faded")"
-  intro_norm="$(mk_tmp_mp4 "$out_dir" "$base" "intro_norm")"
-  main_raw="$(mk_tmp_mp4 "$out_dir" "$base" "main_raw")"
-  main_faded="$(mk_tmp_mp4 "$out_dir" "$base" "main_faded")"
-  hook_intro="$(mk_tmp_mp4 "$out_dir" "$base" "hook_intro")"
-  final_tmp="$(mk_tmp_mp4 "$out_dir" "$base" "final")"
-
-  TMP_FILES+=("$hook_raw" "$hook_faded" "$intro_norm" "$main_raw" "$main_faded" "$hook_intro" "$final_tmp")
-
-  # Slice FIRST (buffers)
   slice_with_buffers "$HOOK_START" "$HOOK_END" "$HOOK_START_BUFFER_SEC" "$HOOK_END_BUFFER_SEC" "$hook_raw" || die "Hook slice failed"
   slice_with_buffers "$CLIP_START" "$CLIP_END" "$CLIP_START_BUFFER_SEC" "$CLIP_END_BUFFER_SEC" "$main_raw" || die "Main slice failed"
 
-  # Then fade
   fade_in_clip "$hook_raw" "$hook_faded" "$HOOK_FADE_IN_SEC" || die "Hook fade-in failed"
   fade_out_clip "$main_raw" "$main_faded" "$MAIN_FADE_OUT_SEC" || die "Main fade-out failed"
 
-  # Normalize intro (simple silent normalize)
-  if [[ "$DRY_RUN" == "false" ]]; then
-    "$FFMPEG_BIN" -y -hide_banner -nostdin \
-      -i "$INTRO_CLIP_PATH" \
-      -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=48000" \
-      -filter_complex \
-      "[0:v]setpts=PTS-STARTPTS,fps=${FPS}[v];[1:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a]" \
-      -map "[v]" -map "[a]" -shortest \
-      -c:v libx264 -pix_fmt yuv420p \
-      -c:a aac -b:a 192k -ar 48000 \
-      "$intro_norm" || die "Intro normalize failed"
-  fi
+  crossfade_two "$hook_faded" "$main_faded" "$final_tmp" || die "Crossfade failed"
 
+  [[ "$DRY_RUN" == "false" ]] && mv -f -- "$final_tmp" "$OUTPUT"
+}
+
+render_hook_intro_main() {
+  local hook_raw hook_faded intro_norm main_raw main_faded hook_intro final_tmp
+  hook_raw="$(tmp_mp4 hook_raw)"
+  hook_faded="$(tmp_mp4 hook_faded)"
+  intro_norm="$(tmp_mp4 intro_norm)"
+  main_raw="$(tmp_mp4 main_raw)"
+  main_faded="$(tmp_mp4 main_faded)"
+  hook_intro="$(tmp_mp4 hook_intro)"
+  final_tmp="$(tmp_mp4 final)"
+
+  slice_with_buffers "$HOOK_START" "$HOOK_END" "$HOOK_START_BUFFER_SEC" "$HOOK_END_BUFFER_SEC" "$hook_raw" || die "Hook slice failed"
+  slice_with_buffers "$CLIP_START" "$CLIP_END" "$CLIP_START_BUFFER_SEC" "$CLIP_END_BUFFER_SEC" "$main_raw" || die "Main slice failed"
+
+  fade_in_clip "$hook_raw" "$hook_faded" "$HOOK_FADE_IN_SEC" || die "Hook fade-in failed"
+  fade_out_clip "$main_raw" "$main_faded" "$MAIN_FADE_OUT_SEC" || die "Main fade-out failed"
+
+  normalize_intro "$intro_norm" || die "Intro normalize failed"
   hard_concat_two "$hook_faded" "$intro_norm" "$hook_intro" || die "Concat failed"
-  crossfade_intro_to_main "$hook_intro" "$main_faded" "$final_tmp" || die "Crossfade failed"
+  crossfade_two "$hook_intro" "$main_faded" "$final_tmp" || die "Crossfade failed"
 
-  [[ "$DRY_RUN" == "false" ]] && mv -f "$final_tmp" "$OUTPUT"
+  [[ "$DRY_RUN" == "false" ]] && mv -f -- "$final_tmp" "$OUTPUT"
 }
 
 # ============================================================
@@ -285,16 +363,23 @@ render_hook_intro_main() {
 # ============================================================
 
 main() {
-  trap cleanup EXIT
   parse_args "$@"
   validate_inputs
 
+  trap cleanup EXIT
+  create_tmp_dir
+
   log "input=$INPUT"
   log "output=$OUTPUT"
+  log "dry-run=$DRY_RUN keep-tmp=$KEEP_TMP no-intro=$NO_INTRO"
   log "clip buffers: start=$CLIP_START_BUFFER_SEC end=$CLIP_END_BUFFER_SEC"
 
   if [[ -n "$HOOK_START" ]]; then
-    render_hook_intro_main
+    if should_include_intro; then
+      render_hook_intro_main
+    else
+      render_hook_and_main_only
+    fi
   else
     render_main_only
   fi
