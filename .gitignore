@@ -6,3 +6,4 @@ scripts/.env
 mock_data/
 upload_scripts/mocks/
 upload_scripts/helpers/.*/concat_list.txt
+*.log
