@@ -41,6 +41,7 @@ RENDER_HELPER=""
 
 DISCOVERY_DIR=""
 INPUT_DIR=""
+NDJSON_DISCOVERY_DIR=""
 
 STAMP=""
 NDJSON_PATH=""
@@ -422,14 +423,26 @@ preflight_checks() {
 # ============================================================
 
 resolve_discovery_dir() {
+  # Discovery dir precedence:
+  # 1) --source-dir
+  # 2) IPF_RECORDINGS_SOURCE_DIR (env/.env)
+  # 3) fallback: current working directory
+  local base=""
+
   if [[ -n "$SOURCE_DIR" ]]; then
-    [[ -d "$SOURCE_DIR" ]] || die "--source-dir does not exist: $SOURCE_DIR"
-    DISCOVERY_DIR="$(
-      CDPATH= cd -- "$SOURCE_DIR" && pwd
-    )" || die "Failed to resolve discovery dir: $SOURCE_DIR"
+    base="$SOURCE_DIR"
+  elif [[ -n "${IPF_RECORDINGS_SOURCE_DIR:-}" ]]; then
+    base="$IPF_RECORDINGS_SOURCE_DIR"
   else
-    DISCOVERY_DIR="$PWD"
+    base="$PWD"
   fi
+
+  [[ -d "$base" ]] || die "Discovery dir does not exist: $base"
+
+  DISCOVERY_DIR="$(
+    CDPATH= cd -- "$base" && pwd
+  )" || die "Failed to resolve discovery dir: $base"
+
   ok "Discovery dir: $DISCOVERY_DIR"
 }
 
@@ -474,12 +487,27 @@ resolve_stamp() {
   ok "Stamp from creation time: $STAMP"
 }
 
+resolve_ndjson_discovery_dir() {
+  # NDJSON discovery precedence:
+  # - If --clips FILE is provided, discovery is bypassed (handled in resolve_ndjson_path)
+  # - If --source-dir DIR is provided, NDJSON discovery uses that dir
+  # - Otherwise, NDJSON MUST be next to the input video
+  if [[ -n "$SOURCE_DIR" ]]; then
+    NDJSON_DISCOVERY_DIR="$DISCOVERY_DIR"
+  else
+    NDJSON_DISCOVERY_DIR="$INPUT_DIR"
+  fi
+
+  ok "NDJSON discovery dir: $NDJSON_DISCOVERY_DIR"
+}
+
 resolve_ndjson_path() {
   if [[ -n "$EXPLICIT_CLIPS" ]]; then
     NDJSON_PATH="$EXPLICIT_CLIPS"
     ok "Clips NDJSON (explicit): $NDJSON_PATH"
   else
-    NDJSON_PATH="$(auto_find_ndjson_for_stamp "$DISCOVERY_DIR" "$STAMP")"
+    [[ -n "$NDJSON_DISCOVERY_DIR" ]] || die "Internal error: NDJSON_DISCOVERY_DIR is not set"
+    NDJSON_PATH="$(auto_find_ndjson_for_stamp "$NDJSON_DISCOVERY_DIR" "$STAMP")"
     ok "Clips NDJSON (auto): $NDJSON_PATH"
   fi
 
@@ -656,6 +684,7 @@ print_summary() {
   ok "Stamp             : $STAMP"
   ok "Discovery dir     : $DISCOVERY_DIR"
   ok "Output dir        : $INPUT_DIR"
+  ok "NDJSON dir        : $NDJSON_DISCOVERY_DIR"
   ok "Log file          : $LOG_FILE"
 
   if [[ "$failed" -gt 0 ]]; then
@@ -698,6 +727,7 @@ main() {
   resolve_source_video
   resolve_input_dir
   resolve_stamp
+  resolve_ndjson_discovery_dir
   resolve_ndjson_path
 
   # 3) Validate NDJSON + compute total
