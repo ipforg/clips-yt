@@ -9,7 +9,7 @@
 # - Validates NDJSON
 # - Computes slice inputs (hook/main bounds)
 # - Delegates ALL actual ffmpeg slicing/transforming to:
-#     ./slice_clip_render.sh
+#     ./helpers/slice_clip_render.sh
 #
 # Output filename:
 #   "YYYY-MM-DD HHH {clip_id} VIDEO_TITLE_FROM_NDJSON.mp4"
@@ -410,7 +410,7 @@ preflight_checks() {
   need_cmd find
   ok "Found dependency: find"
 
-  RENDER_HELPER="$SCRIPT_DIR/slice_clip_render.sh"
+  RENDER_HELPER="$SCRIPT_DIR/helpers/slice_clip_render.sh"
   [[ -x "$RENDER_HELPER" ]] || die "Missing helper or not executable: $RENDER_HELPER (chmod +x slice_clip_render.sh)"
   ok "Render helper: $RENDER_HELPER"
 }
