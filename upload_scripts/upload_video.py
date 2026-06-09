@@ -75,7 +75,10 @@ DESCRIPTION_TEMPLATE_FILE = repo_root() / "data" / "youtube_description_template
 # CONSTANTS / DEFAULTS
 # -----------------------------------------------------------------------------
 
-SCOPES: list[str] = ["https://www.googleapis.com/auth/youtube.upload"]
+SCOPES: list[str] = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.force-ssl",  # required for thumbnails.set
+]
 
 DEFAULT_MADE_FOR_KIDS: bool = False
 
@@ -532,6 +535,33 @@ def upload_video(
 
 
 # -----------------------------------------------------------------------------
+# THUMBNAIL
+# -----------------------------------------------------------------------------
+
+
+def set_thumbnail(
+    youtube: Resource,
+    video_id: str,
+    thumbnail_path: Path,
+    *,
+    logger: logging.Logger,
+) -> None:
+    """Upload a custom thumbnail for an already-uploaded video."""
+    if not thumbnail_path.exists():
+        raise FileNotFoundError(f"Thumbnail not found: {thumbnail_path}")
+
+    suffix = thumbnail_path.suffix.lower()
+    mime = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
+
+    media = MediaFileUpload(str(thumbnail_path), mimetype=mime, resumable=False)
+    youtube.thumbnails().set(
+        videoId=video_id,
+        media_body=media,
+    ).execute()
+    logger.info("Thumbnail set for video %s ← %s", video_id, thumbnail_path.name)
+
+
+# -----------------------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------------------
 
@@ -570,6 +600,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     )
 
     parser.add_argument("--tags", default="", help="Comma-separated tags (added to defaults)")
+    parser.add_argument("--thumbnail", type=Path, help="Path to thumbnail image (JPG/PNG)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--verbose", action="store_true")
 
@@ -616,6 +647,11 @@ def main(argv: Sequence[str]) -> int:
             timestamps=args.timestamps,
         )
 
+        # Validate thumbnail path early if provided (dry-run should catch missing file too)
+        thumbnail: Optional[Path] = args.thumbnail
+        if thumbnail is not None and not thumbnail.exists():
+            raise FileNotFoundError(f"Thumbnail file not found: {thumbnail}")
+
         # IMPORTANT: Dry-run still validates inputs, but does NOT touch OAuth/network.
         if args.dry_run:
             upload_video(
@@ -631,6 +667,8 @@ def main(argv: Sequence[str]) -> int:
                 verbose=args.verbose,
                 logger=logger,
             )
+            if thumbnail:
+                logger.info("[DRY RUN] thumbnail=%s", thumbnail)
             logger.info("Done.")
             return 0
 
@@ -643,7 +681,7 @@ def main(argv: Sequence[str]) -> int:
         creds = get_credentials(paths, SCOPES, logger)
         youtube = build_youtube_client(creds)
 
-        upload_video(
+        video_id = upload_video(
             youtube,
             file_path,
             title=title,
@@ -656,6 +694,9 @@ def main(argv: Sequence[str]) -> int:
             verbose=args.verbose,
             logger=logger,
         )
+
+        if video_id and thumbnail:
+            set_thumbnail(youtube, video_id, thumbnail, logger=logger)
 
         logger.info("Done.")
         return 0

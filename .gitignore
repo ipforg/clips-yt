@@ -1,4 +1,9 @@
 .DS_STORE
+*token*.json
+*client_secret*.json
+*credentials*.json
+__pycache__/
+*.pyc
 scripts/.env
 *.mp4
 */.env

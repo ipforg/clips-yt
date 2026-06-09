@@ -1,3 +1,7 @@
+# Dictation Aliases
+When Rohan uses voice dictation, these words mean something specific:
+- **Nan** or **Nate** = n8n (the automation platform)
+
 # CLAUDE.md
 
 ## Identity

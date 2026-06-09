@@ -19,6 +19,7 @@ PYTHON="$REPO_ROOT/venv/bin/python"
 BRIDGE_PY="$SCRIPT_DIR/generate_launch_ndjson.py"
 SLICER_SH="$SCRIPT_DIR/slice_clips.sh"
 TRIMMER_SH="$SCRIPT_DIR/helpers/trim_silence.sh"
+THUMB_FETCHER_PY="$SCRIPT_DIR/fetch_thumbnails.py"
 UPLOADER_PY="$SCRIPT_DIR/upload_video.py"
 
 ts() { date +'%F %T'; }
@@ -35,6 +36,7 @@ BATCH_SIZE=10
 DRY_RUN=false
 SKIP_UPLOADED=true
 OUTPUT_DIR=""
+THUMB_POLL_WAIT=0
 
 # Clip boundary buffer (5s to avoid cutting speech at timestamp gaps)
 export SLICE_CLIPS_CLIP_START_BUFFER_SEC=5
@@ -58,6 +60,7 @@ Options:
   --dry-run              Preview only — no slicing, no upload
   --no-skip-uploaded     Include clips that already have yt_status set
   --output-dir DIR       NDJSON output dir (default: recordings-dir)
+  --thumb-poll-wait N    Seconds to wait for n8n thumbnail generation before fetching (default: 0)
   -h, --help             Show this help
 EOF
 }
@@ -70,6 +73,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=true; shift ;;
     --no-skip-uploaded) SKIP_UPLOADED=false; shift ;;
     --output-dir) shift; OUTPUT_DIR="$1"; shift ;;
+    --thumb-poll-wait) shift; THUMB_POLL_WAIT="$1"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Unknown flag: $1" ;;
   esac
@@ -84,13 +88,14 @@ RECORDINGS_DIR="$(cd -- "$RECORDINGS_DIR" && pwd)"
 [[ -f "$BRIDGE_PY" ]] || die "Bridge script not found: $BRIDGE_PY"
 [[ -f "$SLICER_SH" ]] || die "Slicer not found: $SLICER_SH"
 [[ -f "$TRIMMER_SH" ]] || die "Trimmer not found: $TRIMMER_SH"
+[[ -f "$THUMB_FETCHER_PY" ]] || die "Thumb fetcher not found: $THUMB_FETCHER_PY"
 [[ -f "$UPLOADER_PY" ]] || die "Uploader not found: $UPLOADER_PY"
 
 # ============================================================
 # Step 1: Generate NDJSON + meta from sheet
 # ============================================================
 
-log "Step 1/4: Generating NDJSON from Video Production sheet..."
+log "Step 1/5: Generating NDJSON from Video Production sheet..."
 
 BRIDGE_ARGS=(
   --tier "$TIER"
@@ -124,7 +129,7 @@ log "Generated $CLIP_COUNT clip(s) in NDJSON"
 # Step 2: Slice clips (grouped by source recording stamp)
 # ============================================================
 
-log "Step 2/4: Slicing clips..."
+log "Step 2/5: Slicing clips..."
 
 # Group NDJSON lines by stamp (YYYY-MM-DD_HNN → "YYYY-MM-DD HHH")
 # Each stamp needs its own slicer run with the matching source video.
@@ -196,7 +201,7 @@ log "Sliced ${#sliced_files[@]} clip(s)"
 # Step 3: Trim silence from each sliced clip
 # ============================================================
 
-log "Step 3/4: Trimming silence..."
+log "Step 3/5: Trimming silence..."
 
 for f in "${sliced_files[@]}"; do
   log "Trimming: $(basename "$f")"
@@ -206,10 +211,25 @@ done
 log "Silence trimming complete"
 
 # ============================================================
-# Step 4: Upload to YouTube
+# Step 4: Fetch thumbnails from Drive
 # ============================================================
 
-log "Step 4/4: Uploading to YouTube (unlisted)..."
+log "Step 4/5: Fetching thumbnails from Drive..."
+
+if [[ -f "$META_FILE" ]]; then
+  THUMB_ARGS=(--meta-file "$META_FILE" --thumb-dir "$OUTPUT_DIR")
+  [[ "$THUMB_POLL_WAIT" -gt 0 ]] && THUMB_ARGS+=(--poll-wait "$THUMB_POLL_WAIT")
+  "$PYTHON" "$THUMB_FETCHER_PY" "${THUMB_ARGS[@]}" \
+    || log "WARN: Thumbnail fetch failed — uploads will proceed without thumbnails"
+else
+  log "WARN: No meta file found at $META_FILE — skipping thumbnail fetch"
+fi
+
+# ============================================================
+# Step 5: Upload to YouTube
+# ============================================================
+
+log "Step 5/5: Uploading to YouTube (unlisted)..."
 
 # Build per-clip upload args from meta JSON
 i=0
@@ -232,10 +252,12 @@ for f in "${sliced_files[@]}"; do
       title=$(echo "$meta_entry" | jq -r '.title // empty')
       desc=$(echo "$meta_entry" | jq -r '.description_top // empty')
       tags=$(echo "$meta_entry" | jq -r '.tags | join(",") // empty' 2>/dev/null || true)
+      thumb=$(echo "$meta_entry" | jq -r '.thumbnail_path // empty')
 
       [[ -n "$title" ]] && upload_args+=(--title "$title")
       [[ -n "$desc" ]] && upload_args+=(--description "$desc")
       [[ -n "$tags" ]] && upload_args+=(--tags "$tags")
+      [[ -n "$thumb" && -f "$thumb" ]] && upload_args+=(--thumbnail "$thumb")
     fi
   fi
 

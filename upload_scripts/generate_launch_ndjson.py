@@ -37,7 +37,9 @@ TOKEN_FILE = PIPELINE_DIR / "bridge_token.json"
 
 SHEET_ID = "1rRVGR_vckaZQrzpmiFn1TuOE2Zg5MTWn-WXV4MOOoZY"
 SHEET_TAB = "Video Production"
-DRIVE_FOLDER_ID = "1LSFO1IWmqhhZMBs6kSIXbQgs6bcpTq25"
+# Drive folders containing clip JSONs (search both)
+DRIVE_FOLDER_BACKLOG = "1s2mqvFgHun-rVpoQhclPqrLz38KSVn8H"  # #0J 4847 CLIPS.BACKLOG.DONE.JSONS (old recordings, no hooks)
+DRIVE_FOLDER_NEW     = "1LSFO1IWmqhhZMBs6kSIXbQgs6bcpTq25"  # New live satsang recordings (has hooks)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TAGS_FILE = REPO_ROOT / "data" / "youtube_default_tags.txt"
@@ -52,6 +54,13 @@ TIMESTAMP_RE = re.compile(r"\[(\d{2}:\d{2}:\d{2}(?:\.\d+)?)\]")
 
 MIN_HOOK_CLIP_SECS = 120
 MAX_HOOK_SECS = 20
+
+# Thumbnail triggering — PRE-YT tab (populated by #0-C Pre-YT Clip Processor)
+THUMB_SHEET_ID = "1g_grBz44E6f8j32VKEa-tIcs7lcUWKjnkdfl5__5Zho"
+THUMB_SHEET_TAB = "PRE-YT"
+SHEETS_WRITE_TOKEN = PIPELINE_DIR / "sheets_token.json"
+
+THUMB_DRIVE_FOLDER_ID = "1sDom3DJ3wFK5BCa38tRP6x9PXuN8wN1M"
 
 log = logging.getLogger("generate_launch_ndjson")
 
@@ -85,6 +94,164 @@ def get_credentials() -> Credentials:
     TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
     TOKEN_FILE.chmod(0o600)
     return creds
+
+
+def get_sheets_write_credentials() -> Credentials:
+    if not SHEETS_WRITE_TOKEN.exists():
+        raise FileNotFoundError(
+            f"Missing Sheets write token: {SHEETS_WRITE_TOKEN}\n"
+            "Run with spreadsheets (not readonly) scope to create it."
+        )
+    creds = Credentials.from_authorized_user_file(
+        str(SHEETS_WRITE_TOKEN), ["https://www.googleapis.com/auth/spreadsheets"]
+    )
+    if creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+            SHEETS_WRITE_TOKEN.write_text(creds.to_json(), encoding="utf-8")
+            SHEETS_WRITE_TOKEN.chmod(0o600)
+        except RefreshError:
+            raise RuntimeError("Sheets write token refresh failed — re-auth needed")
+    return creds
+
+
+# ---------------------------------------------------------------------------
+# Thumbnail triggering — find quote rows in PRE-YT, set Create Thumbs = Y
+# ---------------------------------------------------------------------------
+
+RECORDING_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+
+
+def get_best_quote(obj: dict) -> str:
+    qc_raw = obj.get("quote_candidates", "")
+    if qc_raw:
+        try:
+            qc = json.loads(qc_raw) if isinstance(qc_raw, str) else qc_raw
+            if isinstance(qc, list) and qc:
+                return str(qc[0])
+        except (json.JSONDecodeError, TypeError):
+            pass
+    smh = obj.get("social_media_hook", "")
+    if smh:
+        return smh
+    return ""
+
+
+def _extract_recording_date(filename: str) -> str:
+    m = RECORDING_DATE_RE.search(filename)
+    return m.group(1) if m else ""
+
+
+def _fuzzy_quote_match(quote: str, og_quote: str, threshold: int = 5) -> bool:
+    nq = normalize_text(quote)
+    no = normalize_text(og_quote)
+    if not nq or not no:
+        return False
+    qw = nq.split()
+    ow = no.split()
+    if len(qw) < 3 or len(ow) < 3:
+        return False
+    head = " ".join(qw[:threshold])
+    return head in no
+
+
+def trigger_thumbnail_rows(
+    matched_clips: list[tuple[dict, dict]],
+    sheets_write_svc,
+) -> int:
+    # Read only columns we need: IN Filename (A), OG Quote (G), Create Thumbs (Z)
+    result = (
+        sheets_write_svc.spreadsheets()
+        .values()
+        .get(
+            spreadsheetId=THUMB_SHEET_ID,
+            range=f"'{THUMB_SHEET_TAB}'!A:Z",
+        )
+        .execute()
+    )
+    rows = result.get("values", [])
+    if not rows:
+        log.warning("PRE-YT sheet is empty — cannot trigger thumbnails")
+        return 0
+
+    headers = rows[0]
+    col = {h: i for i, h in enumerate(headers)}
+
+    for rc in ("IN Filename", "OG Quote", "Create Thumbs"):
+        if rc not in col:
+            log.error("PRE-YT missing required column: %s", rc)
+            return 0
+
+    fn_idx = col["IN Filename"]
+    quote_idx = col["OG Quote"]
+    create_idx = col["Create Thumbs"]
+
+    # Index PRE-YT rows by recording date for fast lookup
+    date_rows: dict[str, list[tuple[int, list]]] = {}
+    for row_num, row in enumerate(rows[1:], 2):
+        fn = row[fn_idx].strip() if fn_idx < len(row) else ""
+        rd = _extract_recording_date(fn)
+        if rd:
+            date_rows.setdefault(rd, []).append((row_num, row))
+
+    triggered = 0
+    updates: list[dict] = []
+
+    for clip, obj in matched_clips:
+        clip_id = clip["clip_id"]
+        clip_date = _extract_recording_date(clip_id)
+        if not clip_date:
+            log.debug("No date in clip_id for thumbnail match: %s", clip_id[:60])
+            continue
+
+        quote = get_best_quote(obj)
+        if not quote:
+            log.debug("No quote for thumbnail: %s", clip_id[:60])
+            continue
+
+        candidates = date_rows.get(clip_date, [])
+        if not candidates:
+            log.debug("No PRE-YT rows for date %s", clip_date)
+            continue
+
+        best_row_num = None
+        for row_num, row in candidates:
+            og = row[quote_idx].strip() if quote_idx < len(row) else ""
+            status = row[create_idx].strip().upper() if create_idx < len(row) else ""
+            if status == "Y":
+                continue
+            if _fuzzy_quote_match(quote, og):
+                best_row_num = row_num
+                break
+
+        if not best_row_num:
+            log.debug("No matching TODO quote in PRE-YT for: %s", clip_id[:60])
+            continue
+
+        # Create Thumbs is column Z (index 25, 1-indexed = col 26 = Z)
+        cell = f"'{THUMB_SHEET_TAB}'!{chr(65 + create_idx)}{best_row_num}"
+        updates.append({
+            "range": cell,
+            "values": [["Y"]],
+        })
+        triggered += 1
+        log.info("Thumbnail trigger: row %d ← Y  (date=%s, clip=%s)",
+                 best_row_num, clip_date, clip_id[:50])
+
+    if not updates:
+        log.info("No PRE-YT rows to trigger for thumbnails")
+        return 0
+
+    sheets_write_svc.spreadsheets().values().batchUpdate(
+        spreadsheetId=THUMB_SHEET_ID,
+        body={
+            "valueInputOption": "USER_ENTERED",
+            "data": updates,
+        },
+    ).execute()
+
+    log.info("Triggered %d thumbnail row(s) on PRE-YT", triggered)
+    return triggered
 
 
 # ---------------------------------------------------------------------------
@@ -349,27 +516,28 @@ def read_sheet(sheets_svc, tiers: set[str], skip_uploaded: bool) -> list[dict]:
 
 def list_drive_folder(drive_svc) -> dict[str, list[dict]]:
     index: dict[str, list[dict]] = {}
-    page_token = None
 
-    while True:
-        resp = (
-            drive_svc.files()
-            .list(
-                q=f"'{DRIVE_FOLDER_ID}' in parents and trashed = false",
-                fields="nextPageToken, files(id, name)",
-                pageSize=1000,
-                pageToken=page_token,
+    for folder_id in (DRIVE_FOLDER_BACKLOG, DRIVE_FOLDER_NEW):
+        page_token = None
+        while True:
+            resp = (
+                drive_svc.files()
+                .list(
+                    q=f"'{folder_id}' in parents and trashed = false",
+                    fields="nextPageToken, files(id, name)",
+                    pageSize=1000,
+                    pageToken=page_token,
+                )
+                .execute()
             )
-            .execute()
-        )
-        for f in resp.get("files", []):
-            dh = extract_date_hour(f["name"])
-            if dh:
-                index.setdefault(dh, []).append(f)
+            for f in resp.get("files", []):
+                dh = extract_date_hour(f["name"])
+                if dh:
+                    index.setdefault(dh, []).append(f)
 
-        page_token = resp.get("nextPageToken")
-        if not page_token:
-            break
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
 
     total = sum(len(v) for v in index.values())
     log.info("Drive index: %d files across %d date-hours", total, len(index))
@@ -539,6 +707,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--drive-only", action="store_true",
                    help="Skip local JSONs, use Drive folder only")
     p.add_argument("--dry-run", action="store_true", help="Preview only, no file writes")
+    p.add_argument("--trigger-thumbnails", action="store_true",
+                   help="Set Create Thumbs=Y on matching PRE-YT rows to trigger n8n thumbnail generation")
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args(argv)
 
@@ -589,6 +759,7 @@ def main(argv: list[str] | None = None) -> int:
     default_tags = load_default_tags(DEFAULT_TAGS_FILE)
     ndjson_lines: list[dict] = []
     meta_entries: list[dict] = []
+    matched_pairs: list[tuple[dict, dict]] = []
     json_cache: dict[str, list[dict]] = {}
     skipped = 0
 
@@ -644,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
 
         ndjson_lines.append(line)
         meta_entries.append(meta)
+        matched_pairs.append((clip, matched))
 
         tag = "DRY" if args.dry_run else "OK"
         hook_info = f"hook={line['hook_start']}→{line['hook_end']}" if line["hook_start"] else "no-hook"
@@ -657,6 +829,17 @@ def main(argv: list[str] | None = None) -> int:
     if not ndjson_lines:
         log.warning("No clips matched — nothing to write")
         return 0
+
+    # --- trigger thumbnails (early — before slicing) ---
+    if args.trigger_thumbnails and not args.dry_run:
+        log.info("Triggering thumbnails on PRE-YT sheet...")
+        try:
+            write_creds = get_sheets_write_credentials()
+            write_svc = build("sheets", "v4", credentials=write_creds)
+            triggered = trigger_thumbnail_rows(matched_pairs, write_svc)
+            log.info("Thumbnails: %d PRE-YT row(s) set to Y", triggered)
+        except Exception as e:
+            log.error("Thumbnail trigger failed: %s", e)
 
     # --- dry-run preview ---
     if args.dry_run:
