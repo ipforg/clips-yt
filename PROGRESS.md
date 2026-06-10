@@ -1,13 +1,22 @@
 # YouTube Upload Pipeline — Progress
 
 ## Current Status
-**Stage: Ready for end-to-end test on the RECORDING COMPUTER (not this Mac)**
+**Stage: #0-I + #0-J built, both need UI config — next: #01-E schedule trigger + Mac cron wrapper**
 
-Core pipeline is built and dry-run proven on this Mac. Next step is moving to the recording computer and running one real new video all the way through: slice → thumbnail → upload to YouTube → social media out. Backlog processing (audio/video quality, Supertone Clear batch) is secondary — do NOT start that until the live pipeline is proven.
+Core upload pipeline is built and dry-run proven. Two n8n flows (#0-I, #0-J) + Mac cron wrapper needed for full automation. Architecture reviewed and simplified (see section 10).
 
-### Priority order:
-1. **PRIMARY** — Get one new live recording through the full pipeline end-to-end on the recording computer
-2. **SECONDARY** — Backlog processing (4,847 clips, Supertone Clear batch, LUT, quality_process.sh)
+### Build order:
+1. **DONE** — Build #0-I (Poller: triage + thumbnail watcher) — needs UI config
+2. **NEXT** — Build #0-J (Telegram Handler: all callbacks)
+3. **THEN** — Add schedule trigger to #01-E (currently manual only)
+4. **THEN** — Write Mac cron wrapper script
+5. **THEN** — End-to-end test on recording Mac with one real clip
+6. **SECONDARY** — Backlog processing (4,847 clips, Supertone Clear batch, LUT, quality_process.sh)
+
+### Code changes already done (2026-06-09):
+- ✅ `build_meta_entry()` — `hook_text` field added to `_meta.json` output
+- ✅ `read_sheet()` — skips `backup` and `rejected` rows (backwards compatible)
+- ✅ Video Production sheet — `yt_triage_status` + `yt_triage_reason` columns added (BK, BL)
 
 ### What needs to happen on the recording computer:
 - Clone the git repo (or copy scripts across)
@@ -15,6 +24,57 @@ Core pipeline is built and dry-run proven on this Mac. Next step is moving to th
 - Install Reaper + Supertone Clear (Universal build, same steps as this Mac)
 - Run OAuth once in browser (Google + YouTube tokens auto-generate)
 - Run `run_launch_pipeline.sh` with a real clip
+
+---
+
+## Live Pipeline — Three-Stage Automation
+
+```
+0-G writes clip to Video Production sheet (star_rating from 0-E)
+  ↓
+n8n polling flow detects unprocessed rows (yt_triage_status blank)
+  ↓
+┌─────────────────────────────────────────────────────┐
+│ STAGE 1: TRIAGE                                     │
+│                                                     │
+│  star_rating ≥ 4.5 → auto-proceed to Stage 2        │
+│  star_rating < 4.5 → Telegram triage message:       │
+│    [Produce]         → Stage 2                      │
+│    [Not for YouTube] → mark backup + optional note  │
+│    [Delete]          → mark rejected + required note│
+└─────────────────────────────────────────────────────┘
+  ↓ (auto-approve OR [Produce])
+┌─────────────────────────────────────────────────────┐
+│ STAGE 2: THUMBNAIL GENERATION                       │
+│                                                     │
+│  bridge sets Create Thumbs = Y on PRE-YT            │
+│  #01-E generates 3 thumbnails (Gemini 2.5 Flash)    │
+│  AI vision reviewer picks best → highlights in msg  │
+└─────────────────────────────────────────────────────┘
+  ↓
+┌─────────────────────────────────────────────────────┐
+│ STAGE 3: FULL TELEGRAM APPROVAL                     │
+│                                                     │
+│  Shows: 3 thumbnails (AI pick highlighted)          │
+│         title / hook / description / tags           │
+│         edit buttons for each field                 │
+│         optional note to sheet                      │
+│         [UPLOAD NOW]  [Skip]                        │
+└─────────────────────────────────────────────────────┘
+  ↓ [UPLOAD NOW]
+Recording Mac pipeline runs automatically:
+  slice_clips.sh → trim_silence.sh → fetch_thumbnails.py → upload_video.py
+  ↓
+Telegram: "✅ Uploaded — [YouTube link]" + swap thumbnail option
+```
+
+**Key principle:** Both paths (auto-approve ≥4.5★ and manual [Produce]) enter Stage 2 identically. Stage 3 is the same for every clip.
+
+**Implementation:** Two n8n flows (#0-I poller, #0-J Telegram handler) + Mac cron wrapper. See section 10 for full architecture.
+
+**Trigger:** Flow A polls every 15 min for blank `yt_triage_status` rows. Flow C polls every 15 min for completed thumbnails.
+
+**Mac side:** Cron job polls sheet for `yt_triage_status = approved`, runs pipeline, writes `uploaded` + YouTube URL back to sheet.
 
 ---
 
@@ -27,8 +87,9 @@ Core pipeline is built and dry-run proven on this Mac. Next step is moving to th
 │                     CLIP PIPELINE (technical)                   │
 │                                                                 │
 │  Recording                                                      │
-│    → #01-A/B  (transcribe)                                      │
-│    → #0-C     (extract quotes → PRE-YT sheet)                   │
+│    → #01-A/B  (transcribe audio → text)                         │
+│    → #0-B     (extract clips/quotes → writes rows to PRE-YT)    │
+│    → #0-C     (catalogue clip JSONs → Batch Ledger)             │
 │    → #0-D     (quality gate)                                    │
 │    → #0-E     (master/trim)                                     │
 │    → #0-G     (ingest to VDB + write JSON)                      │
@@ -43,15 +104,28 @@ Core pipeline is built and dry-run proven on this Mac. Next step is moving to th
               │ generate_launch_ndjson.py │
               └──────────┬───────────────┘
                          ↓
+               Sets Create Thumbs = Y on PRE-YT
+                         ↓
+               #01-E generates 3 thumbnails (Gemini 2.5 Flash)
+                         ↓
+               AI vision reviewer picks best → sets Use Thumb
+                         ↓
+               ┌──────────────────────────────┐
+               │   TELEGRAM APPROVAL GATE     │  ← pipeline pauses here
+               │  (new — not yet built)       │
+               └──────────┬───────────────────┘
+                          ↓ tap [UPLOAD NOW]
                YouTube upload with:
                - sliced video (from JSON timestamps)
-               - thumbnail (from PRE-YT via fetch_thumbnails.py)
-               - title/description/tags (from Video Production sheet)
+               - selected thumbnail (downloaded via fetch_thumbnails.py)
+               - title/description/tags (reviewed + optionally edited in Telegram)
+                         ↓
+               Telegram post-upload notification (YouTube link + swap options)
 
 ┌─────────────────────────────────────────────────────────────────┐
 │              PRE-YT (creative — visual assets)                  │
 │                                                                 │
-│  Populated by #0-C for EVERY recording (9,561 quote rows)      │
+│  Populated by #0-B for EVERY recording (9,561 quote rows)      │
 │  One row per notable quote, not per clip                        │
 │                                                                 │
 │  Per row: AI-suggested meme text, thumb text, image prompts     │
@@ -183,6 +257,145 @@ Our bridge script sets `Create Thumbs = Y` on PRE-YT → #01-E reads PRE-YT for 
 
 ---
 
+### 10. BUILD: Full Live Pipeline — Two n8n Flows + Mac Automation
+
+**Goal:** Fully automatic pipeline from 0-G output to YouTube upload. No manual scripts. Human input only via Telegram taps.
+
+#### Pipeline status tracking
+
+`yt_triage_status` column (BK) tracks each clip through the entire pipeline:
+
+| Status | Set by | Meaning |
+|---|---|---|
+| blank | 0-G | New clip, not yet seen by pipeline |
+| NA | bulk script | Legacy row (pre-system), ignored by pipeline |
+| queued | #0-I or #0-J | Passed triage, Create Thumbs = Y set on PRE-YT, waiting for #01-E + approval |
+| approval_sent | #0-I | Telegram approval message sent, waiting for tap |
+| approved | #0-J | [UPLOAD NOW] tapped, ready for Mac to process |
+| uploaded | Mac cron | YouTube upload complete |
+| backup | #0-J | [Not for YouTube] — kept but not uploaded |
+| rejected | #0-J | [Delete] — marked for removal |
+
+`yt_triage_reason` column (BL): free text. Blank for auto-approve; optional for backup; required for rejected.
+
+**No files are physically deleted or moved.** The sheet row carries the decision.
+
+#### Two-flow architecture (continues pipeline numbering: 0-I, 0-J)
+
+Simplified from original four-flow design. One poller does both triage + thumbnail watching. One Telegram handler routes all callbacks via `callback_data` prefix.
+
+```
+#0-I: POLLER (triage + thumbnail watcher)
+─────────────────────────────────────────
+Schedule (15 min)
+  → Read Video Production sheet
+  →
+  → PASS 1 — TRIAGE (new clips)
+  → Filter: yt_triage_status = blank
+  → SplitInBatches
+  → IF star_rating ≥ 4.5
+     YES → write queued + set Create Thumbs = Y on PRE-YT (with pipeline title)
+     NO  → Send Telegram triage msg (inline keyboard → #0-J)
+  →
+  → PASS 2 — THUMBNAIL CHECK (queued clips)
+  → Filter: yt_triage_status = queued
+  → Cross-ref PRE-YT: is Thumb 1 populated?
+  → SplitInBatches (only rows with thumbnails ready)
+  → AI vision reviewer picks best thumbnail (Gemini 2.5 Flash)
+  → Send Stage 3 Telegram approval msg
+    (3 thumbnails + metadata + edit/upload buttons → #0-J)
+  → Write approval_sent to sheet
+
+#0-J: TELEGRAM HANDLER (all callbacks)
+───────────────────────────────────────
+Telegram Trigger (callback_query)
+  → Parse callback_data prefix
+  → Switch:
+     triage_produce    → write queued + set Create Thumbs = Y on PRE-YT
+     triage_notforyt   → prompt optional note → write backup
+     triage_delete     → require note → write rejected
+     approve_upload    → write approved → send "processing..." confirmation
+     approve_edit_*    → prompt for new text → update meta → re-send approval msg
+     approve_thumb_*   → update Use Thumb on PRE-YT → re-send with new selection
+     approve_skip      → write skipped to sheet
+
+Mac Cron Job (every 15 min):
+  → Poll Video Production sheet for yt_triage_status = approved
+  → For each approved clip: run existing pipeline
+    (slice → trim → fetch thumb → upload)
+  → Write uploaded to sheet + YouTube URL to yt_video_id
+  → Telegram notification: "✅ Uploaded — [link]"
+```
+
+**#01-E automation decision (2026-06-09):** Start fully automated. The pipeline already produces strong titles (seo_meta_title from 0-E). #01-E will run on a schedule trigger (to be added). If thumbnail quality is poor, the Stage 3 Telegram approval is the safety net — reject and retry there. No manual title-editing step needed upfront. If results are consistently bad, revert to manual later.
+
+#### Laptop usage & future optimisation
+
+**Current approach (v1):** After satsang, run `caffeinate -t 14400` (4-hour stay-awake timer). Mac cron job picks up approved clips, slices from source recordings on local drive, uploads to YouTube. Laptop can sleep after timer expires. If approval happens after timer, upload runs next time laptop opens.
+
+**Future optimisation (v2):** Slice all clips immediately when 0-G finishes (while laptop is still awake), before triage. Store sliced clips on Drive. Then triage/approval/upload don't need the laptop at all — the small sliced clips are in the cloud. Wastes some slicing on clips that get rejected, but ffmpeg slicing is fast (seconds per clip). This fully decouples the laptop from the approval/upload step, so the laptop can close right after initial processing.
+
+#### Triage Telegram message (Flow A → sends for <4.5★ clips)
+
+```
+🎬 New clip — did not reach 4.5★ auto-approve threshold
+   (clips rated 4.5★ and above proceed automatically)
+
+📅 Source: 2025-10-01 Satsang
+⭐ Rating: 4.2
+⏱️  Duration: 3m 44s
+
+📌 Title: "clip title here"
+🪝 Hook: "hook quote here"
+
+━━━━━━━━━━━━━━━━━━━━
+[✅ Produce]  [📦 Not for YouTube]  [🗑️ Delete]
+```
+
+On Produce — bot prompts: "Any note? (tap Skip to leave blank)" → optional, written to `yt_triage_reason`.
+On Not for YouTube — bot prompts: "Any note? (tap Skip to leave blank)" → optional, written to `yt_triage_reason`.
+On Delete — bot prompts: "Why are you deleting this clip?" → free text reply → required, written to `yt_triage_reason`.
+
+#### Folder behaviour
+
+Clips that go to YouTube will move to a "Published" folder after upload — naturally separating published content from everything else. What remains in the 0G folder over time is lower-rated and backup clips (B/C grade), usable for other purposes. No manual cleanup needed.
+
+#### Resolved decisions
+
+- **#01-E trigger:** Currently manual. Will add schedule trigger so it auto-runs. Titles from pipeline (seo_meta_title) are strong enough — no manual title editing needed. Safety net = Stage 3 Telegram approval.
+- **Status simplification:** Dropped `thumb_pending` and `thumb_ready`. #0-I Pass 2 simply checks for `queued` rows where PRE-YT Thumb 1 is populated — fewer states, same logic.
+- **Two flows, not four:** Combined triage poller + thumbnail watcher into one flow (#0-I). Combined triage handler + approval handler into one flow (#0-J). `callback_data` prefix routes all Telegram callbacks in a single Switch node. Simpler to maintain, fewer schedule triggers.
+- **Laptop strategy:** v1 uses `caffeinate` (4-hour timer after satsang). v2 (future) slices clips upfront before triage so laptop can close immediately after initial processing.
+
+#### Pipeline numbering note
+
+| Flow | Status | Purpose |
+|---|---|---|
+| #0-F | Reserved | Left blank intentionally for future mid-pipeline step |
+| #0-H | Exists | Backlog flow — stored transcripts for 4,600+ clips |
+| #0-I | **Built + configured** | Poller (triage + thumbnail watcher) |
+| #0-J | **Built + configured** | Telegram Handler (all callbacks) |
+
+#### Build checklist
+
+- [x] `yt_triage_status` + `yt_triage_reason` columns added to Video Production sheet (BK, BL)
+- [x] 4,603 legacy rows set to NA
+- [x] Bridge script `read_sheet()` filters out backup/rejected
+- [x] `hook_text` added to `build_meta_entry()`
+- [x] **#0-I** — `[CLAUDE-TESTING] #0-I Poller` — triage + thumbnail watcher (flow ID: `jrdKhsUnJrIztJys`) — **BUILT + UI CONFIG DONE** (Sheets nodes replaced, credentials set)
+- [x] **#0-J** — `[CLAUDE-TESTING] #0-J Telegram Handler` — all Telegram callbacks (flow ID: `XWFG3PS1lnBHc5tN`) — **BUILT + UI CONFIG DONE** (Sheets nodes replaced, credentials set, TG confirms wired)
+- [ ] **#01-E schedule trigger** — add cron/schedule trigger to existing #01-E flow (currently manual only)
+- [x] **Mac cron wrapper** — `cron_upload_approved.py` + `.sh` wrapper + launchd plist — **BUILT** (needs .env config + manual test before installing)
+- [ ] **End-to-end test** — one real clip through the full pipeline on the recording Mac
+
+#### Monitoring (build after v1 works)
+
+- **Stuck clip alerter** — schedule flow (every 6 hours), checks for clips stuck in `queued`/`approval_sent` for >2 hours. Sends Telegram nudge.
+- **Weekly digest** — Telegram summary: X uploaded, Y pending, Z stuck. Simple sheet aggregation.
+- **AI triage auto-learner** — after 50+ manual decisions, predict [Produce] vs [Not for YouTube] from patterns. Low priority.
+
+---
+
 ## Session Log
 
 ### Session 1 (2026-06-08, earlier)
@@ -205,6 +418,53 @@ Our bridge script sets `Create Thumbs = Y` on PRE-YT → #01-E reads PRE-YT for 
   - `upload_video.py` — added `--thumbnail` arg + `set_thumbnail()` + `youtube.force-ssl` scope
   - `run_launch_pipeline.sh` — added Step 4 (fetch thumbnails), passes `--thumbnail` to upload
 - **Clarified architecture:** two clip paths (backlog vs new), three AI passes, PRE-YT as visual layer
+
+### Session 3 (2026-06-09, earlier)
+- **Confirmed: #0-B populates PRE-YT** — via "Add Clips to PRE-YT" and "Add Quotes to PRE-YT" sub-workflows. #0-C writes to Batch Ledger only. Closed question #8.
+- **Corrected architecture diagram** — fixed #0-C label, added #0-B to sequence
+- **Designed Telegram Approval Gate** (section 9) — full message layout, button logic, technical implementation plan. Pipeline will pause after AI thumbnail selection and wait for Rohan's tap to upload.
+- **n8n MCP added to Claude Code at user scope** — available from next session restart (previously was project-scoped to ipf_scripts directory only)
+- **n8n safety rules** — condensed critical rules added to `~/.claude/CLAUDE.md`; full technical reference written to `/Users/Rohan/Documents/Claude/n8n-rules.md`
+- **File access tightened** — Claude Code permissions changed from `Documents/N8N/**` → `Documents/Claude/**` (broader but controlled); `open` permission similarly tightened
+- **n8n MCP verified ready** — user-scope config confirmed in `~/.claude.json`, Docker image present locally (`ghcr.io/czlonkowski/n8n-mcp:latest`). Will load automatically next session — no setup needed.
+
+### Session 3 continued (2026-06-09, later)
+- **Tier system clarified** — A/B/C tiers already encode star rating (4.8★ → A/B in batch process). For live clips going forward, `star_rating` used directly as gate. New 0-G clips need tier assigned before bridge picks them up (currently manual).
+- **Designed Triage Gate** (section 10) — quality gate for live pipeline clips. 4.5+ star auto-proceeds; below 4.5 gets Telegram triage with [Produce] / [Not for YouTube] / [Delete]. Sheet-only implementation: `yt_triage_status` + `yt_triage_reason` columns. No files deleted or moved.
+- **Folder separation** — clips that upload to YouTube move to Published folder naturally; 0G retains lower-rated/backup clips. No manual cleanup needed.
+- **AI thumbnail reviewer clarified** — all 3 thumbnails always shown in Telegram; AI pick highlighted. Feedback loop: disagreements logged for future training. Eventually AI can auto-select.
+- **Approval gate decisions resolved** — batching = summary list first; schedule visibility = default unlisted; n8n = thin routing flow (not extending existing); hook text needs adding to `build_meta_entry()`.
+- **Hook text gap identified** — `_meta.json` currently has no hook text field (only timestamps in `.ndjson`). Need one line in `build_meta_entry()` to add hook text for Telegram display.
+
+### Session 4 (2026-06-09, evening)
+- **Built #0-I Poller flow** — n8n flow ID `jrdKhsUnJrIztJys`, URL: https://n8n.premrohan.net/workflow/jrdKhsUnJrIztJys
+- **23 nodes total** (16 functional + 7 sticky notes with clickable sheet URLs)
+- **Pass 1 (Triage):** Schedule Trigger (15 min) -> Read Video Production -> Filter blank yt_triage_status -> SplitInBatches -> IF star_rating >= 4.5 -> YES: write queued + set Create Thumbs on PRE-YT -> NO: Telegram triage message with inline keyboard (Produce/Not for YouTube/Delete)
+- **Pass 2 (Thumb Watch):** Read Video Production -> Filter queued rows -> SplitInBatches -> IF Thumb Ready -> YES: Telegram approval placeholder + write approval_sent -> NO: skip (check next poll)
+- **Known limitations:** Google Sheets UPDATE nodes have ghost config from MCP push — must be deleted and rebuilt in UI. Telegram credentials must be set in UI. CLAUDE-TESTING tag must be added in UI (MCP addTag fails).
+- **Validation result:** 0 connection errors, 3 "Values required" errors (ghost config on Sheets update nodes — expected), 32 warnings (typeVersion, error handling suggestions)
+
+### Session 5 (2026-06-09, night)
+- **Built #0-J Telegram Handler flow** — n8n flow ID `XWFG3PS1lnBHc5tN`, URL: https://n8n.premrohan.net/workflow/XWFG3PS1lnBHc5tN
+- **19 nodes total** (15 functional + 4 sticky notes with sheet URLs and build log)
+- **Flow:** Telegram Trigger (callback_query) -> Code node (parse callback_data into action + clipId) -> Switch node (5 routes + fallback)
+- **Route: triage_produce** -> Sheets Write Queued (VP) -> Sheets Create Thumbs (PRE-YT) -> TG Queued Confirm
+- **Route: triage_notforyt** -> Sheets Write Backup (VP) -> TG Backup Confirm
+- **Route: triage_delete** -> Sheets Write Rejected (VP) -> TG Rejected Confirm
+- **Route: approve_upload** -> Sheets Write Approved (VP) -> TG Approved Confirm
+- **Route: approve_skip** -> Sheets Write Skipped (VP) -> TG Skipped Confirm
+- **Route: fallback** -> TG Unknown Action
+- **Known limitations:** Same as #0-I — Google Sheets UPDATE nodes have ghost config from MCP push, must be deleted and rebuilt in UI. Telegram credentials must be set in UI. CLAUDE-TESTING tag must be added in UI.
+- **Validation result:** 0 connection errors, 12 errors (all ghost config on Sheets update nodes — "Range is required" / "Values are required"), 46 warnings (typeVersion, cachedResultName cosmetic, error handling suggestions)
+- **MCP note:** `n8n_update_partial_workflow` consistently returned "additionalProperties" validation error on MCP v2.57.1 — worked around by using `n8n_update_full_workflow` instead
+
+### Session 6 (2026-06-10, morning)
+- **Simplified architecture from 4 flows to 2** — combined triage poller + thumbnail watcher into #0-I, combined triage handler + approval handler into #0-J. `callback_data` prefix routes all callbacks in a single Switch node.
+- **UI config completed for both flows** — replaced all ghost Sheets UPDATE nodes with properly configured ones (pasted from working #0-D node, changed to Update Row operation). Telegram credentials set. Node names verified against actual flow JSON.
+- **Sheets node approach:** Map Automatically mode on #0-J (upstream Code node controls values), Define Below mode on #0-I (hardcoded values like `approval_sent`). Both work — auto-map is simpler, define-below is more surgical.
+- **Built Mac cron wrapper** — `cron_upload_approved.py` polls sheet for `yt_triage_status = approved`, runs existing pipeline (slice → trim → fetch thumb → upload), writes `uploaded` + video ID back to sheet, sends Telegram notification. Shell wrapper with lock file prevents concurrent runs. launchd plist created (not installed).
+- **Laptop strategy documented** — v1: `caffeinate -t 14400` after satsang. v2 (future): slice upfront so laptop can close immediately.
+- **Remaining:** #01-E schedule trigger (manual UI task), end-to-end test with real clip.
 
 ### Drive folders reference:
 | Folder | ID | Contents |
@@ -239,31 +499,29 @@ Three AI processes generate titles. Need to decide:
 
 ### 5. BUILD: Automated thumbnail selection + retry
 
-**Agreed plan (2026-06-08):**
+**Agreed plan (2026-06-08, refined 2026-06-09):**
 
-The thumbnail workflow currently requires manual review (check 3 generated thumbs, pick best, retry if bad). We're automating this:
+The thumbnail workflow currently requires manual review (check 3 generated thumbs, pick best, retry if bad). We're automating the pre-selection while keeping human oversight.
 
 1. Bridge script sets `Create Thumbs = Y` automatically on PRE-YT
 2. #01-E generates 3 thumbnails via Gemini 2.5 Flash Image
-3. **NEW: AI vision reviewer** evaluates all 3 thumbnails:
-   - Is text readable and correctly rendered?
-   - Is composition suitable for YouTube thumbnail?
-   - Pick the best one, or flag all as bad
-4. If one passes → set `Use Thumb` on PRE-YT → `fetch_thumbnails.py` downloads it → upload with video
-5. If all 3 bad → clear Thumb 1–3 columns (triggers #01-E to regenerate on next poll) → retry once
-6. If retry also fails → upload video without thumbnail, flag for manual review
+3. **AI vision reviewer** evaluates all 3 thumbnails and picks the best one
+4. Telegram approval message shows all 3 thumbnails regardless — AI's pick is **highlighted** (e.g. "AI recommends #2")
+5. Rohan can accept the AI pick or override to #1 or #3
+6. Over time, agree/disagree patterns build a feedback loop → AI selection improves → eventually AI can auto-select without showing all 3
+7. If all 3 bad → clear Thumb 1–3 columns → #01-E regenerates on next poll → retry once
+8. If retry also fails → upload without thumbnail, flag for manual review
 
-**Key assumptions:**
-- Current models (Flash 2.5 / Claude) produce better prompt text than a year ago, so AI-suggested thumbnail text should be more accurate
-- Gemini 2.5 Flash Image rendering accuracy is the remaining variable — but 1 good out of 3 (or 6 with retry) is reasonable
-- The AI vision reviewer is a simple API call (send 3 images, get back selection + reasoning)
+**Why show all 3 always:**
+- Lets you verify the AI is making good picks
+- Feedback loop: disagreements are visible and can be logged for training
+- Low overhead — 3 images in one Telegram media group
 
 **Decisions still needed:**
-- Which model for the vision reviewer? (Claude vision / GPT-4V / other)
+- Which model for the vision reviewer? (Claude vision recommended — already in the stack)
 - What counts as "good enough" for text rendering quality?
-- Should we improve the prompt text generation step first (in #0-C) before automating selection?
 
-**Historical context:** The manual review existed because ~1 year ago AI-generated text on thumbnails was often broken (wrong words, cut off, garbled). The manual step compensated for poor rendering. With improved models this may no longer be necessary for most cases.
+**Historical context:** The manual review existed because ~1 year ago AI-generated text on thumbnails was often broken (wrong words, cut off, garbled). With improved models this may no longer be necessary for most cases.
 
 ### 6. BUILD: Audio + Video Quality Processing for Backlog (and new pipeline)
 
@@ -422,3 +680,124 @@ slice_clips.sh (cut the clip)
 - [Production Expert 2025 Shootout](https://www.production-expert.com/production-expert-1/dialogue-noise-reduction-shootout-2025-the-results) — Clear won for dialogue noise reduction
 - [Reaper Batch Converter](https://forum.cockos.com/showthread.php?t=213067) — batch VST processing workflow
 - [FFmpeg brightness/contrast](https://ottverse.com/adjust-brightness-and-contrast-using-ffmpeg/)
+
+### 7. ARCHITECTURE: Three thumbnail pipelines sharing PRE-YT
+
+PRE-YT is a shared asset layer serving three distinct pipelines:
+
+| Pipeline | Status | Correct thumbnail trigger point |
+|----------|--------|-------------------------------|
+| **1. Live new recordings** | Building now | Our bridge script sets `Create Thumbs = Y` — only after quality gate passed + clip queued for upload |
+| **2. Backlog uploads** | Designed, not built | Same — bridge script triggers only for clips selected for upload (4.5+ rating) |
+| **3. Refresh existing YouTube thumbnails** | Already running (manual) | Separate trigger — run independently to update thumbnails on already-published videos |
+
+**Key process rule:** Do NOT trigger #01-E thumbnail generation until a clip is confirmed for YouTube upload. Generating thumbnails speculatively (before quality gate) wastes Gemini API calls and clutters PRE-YT with data for clips that will never be uploaded. 1 in 5 to 1 in 10 clips reach upload quality — thumbnail generation should only happen for those.
+
+**Potential future need:** A pipeline source flag on PRE-YT rows to distinguish why `Create Thumbs = Y` was set (new upload vs YouTube refresh). Not needed now but worth noting.
+
+### 8. ✅ RESOLVED: What flow populates PRE-YT?
+
+Confirmed (2026-06-09):
+- **#0-B** populates PRE-YT — via two sub-workflows: "Add Clips to PRE-YT" and "Add Quotes to PRE-YT"
+- **#0-C** does NOT write to PRE-YT — it writes to the Batch Ledger sheet and catalogues clip JSONs
+- **#0-G** does NOT write to PRE-YT — it ingests to Qdrant VDB and moves Drive files between folders
+- **#0-D** and **#0-E** do NOT touch PRE-YT — they write to their own review queue tabs only
+
+**Implication:** By the time our bridge script runs (triggered after quality gate), PRE-YT rows already exist (written by #0-B much earlier when the recording was first transcribed). Setting `Create Thumbs = Y` is safe — the row is guaranteed to be there.
+
+---
+
+### 9. BUILD: Telegram Approval Gate (NEW — agreed 2026-06-09)
+
+**Goal:** Replace manual YouTube upload step with a Telegram-based approval gate. Pipeline pauses after thumbnail generation, sends a review message to Telegram, Rohan approves or edits from phone, then upload fires automatically. ~30 seconds of effort per video.
+
+#### How it works
+
+```
+Bridge script sets Create Thumbs = Y on PRE-YT
+  → #01-E generates 3 thumbnails (Gemini 2.5 Flash Image)
+  → AI vision reviewer evaluates all 3 → picks best → sets Use Thumb
+  → n8n sends Telegram approval message (pipeline pauses)
+  → Rohan reviews + optionally edits → taps [UPLOAD NOW]
+  → upload_video.py fires → YouTube upload
+  → Telegram post-upload notification with YouTube link
+```
+
+#### Telegram approval message — full design
+
+```
+🎬 Ready to upload  [2 of 5 in batch]
+
+📅 Source: 2025-10-01 Satsang
+⏱️  Duration: 4m 12s  (Standard — not Shorts)
+
+📌 Title: "The Ego Cannot Survive Stillness"
+[✏️ Edit Title]
+
+🪝 Hook: "The moment you try to hold on to stillness, it vanishes."
+[✏️ Edit Hook]
+
+📝 Description:
+"In this clip, Rohan explains why the ego dissolves..."
+[✏️ Edit Description]
+
+🏷️  Tags: awakening, ego, stillness, advaita
+[✏️ Edit Tags]
+
+👁️  Visibility: Public
+[Public] [Unlisted] [Schedule]
+
+🖼️  Selected thumbnail (AI pick):
+[thumbnail image]
+[Use Thumb 1 ✓] [Use Thumb 2] [Use Thumb 3]
+
+[thumbnail 2 preview] [thumbnail 3 preview]
+
+━━━━━━━━━━━━━━━━━━━━
+[✅ UPLOAD NOW]  [⏭️ Skip]
+```
+
+After upload fires:
+
+```
+✅ Uploaded: "The Ego Cannot Survive Stillness"
+🔗 https://youtube.com/watch?v=xxxxx
+🖼️  Thumbnail: [image]
+
+Swap thumbnail?
+[Use Thumb 2] [Use Thumb 3]
+```
+
+#### Field-by-field: how each edit works
+
+| Field | Button action |
+|---|---|
+| Title | Telegram prompts for text input → updates meta JSON |
+| Hook line | Telegram prompts → updates the prepended hook segment metadata |
+| Description | Telegram prompts → updates meta JSON |
+| Tags | Telegram prompts (comma-separated) → updates meta JSON |
+| Visibility | Inline button toggle → Public / Unlisted / Scheduled |
+| Thumbnail | Inline button → updates `Use Thumb` on PRE-YT → fetcher uses new pick |
+| Upload Now | Fires webhook → triggers `upload_video.py` with final meta |
+| Skip | Flags row as skipped, moves to next in batch |
+
+#### Technical implementation
+
+- **n8n flow** — new webhook-based flow that:
+  1. Receives trigger from bridge script (clip ready for review)
+  2. Downloads thumbnail images from Drive (all 3)
+  3. Sends Telegram media group (3 thumbnail images) + approval message with inline keyboard
+  4. Waits for callback query (button press)
+  5. Handles edit flows (text input back-and-forth)
+  6. On [UPLOAD NOW]: calls upload webhook → triggers `upload_video.py`
+  7. Monitors upload completion → sends post-upload notification
+- **Telegram bot** — uses existing or new bot token; inline keyboard for all buttons
+- **State management** — n8n stores pending upload state between messages (clip ID, current meta, selected thumb)
+
+#### Decisions resolved (2026-06-09)
+
+- **n8n flow:** Thin standalone routing flow — not extending an existing flow. Bridge script fires a webhook instead of calling upload directly. The webhook flow sends Telegram message + waits for callback → fires upload on [UPLOAD NOW].
+- **Schedule visibility:** Default to `unlisted` (already the code default). Not a blocker — Rohan can change in Telegram if needed.
+- **Batching:** Summary list first showing all clips in the batch, then drill into each one for full review.
+- **Hook line in meta JSON:** Hook text is NOT currently written to `_meta.json` — only hook timestamps go to `.ndjson`. Need to add hook text to `build_meta_entry()` in `generate_launch_ndjson.py`. Small change — one extra field.
+- **AI vision reviewer:** Lives in n8n as an HTTP Request node calling Claude API. Highlights AI pick in the Telegram message — all 3 thumbnails still shown for human override.

@@ -479,6 +479,12 @@ def read_sheet(sheets_svc, tiers: set[str], skip_uploaded: bool) -> list[dict]:
         if skip_uploaded and g(row, "yt_status"):
             continue
 
+        # Skip clips that have been triaged out (backup or rejected)
+        # Empty status = not yet triaged = include (backwards compatible)
+        triage = g(row, "yt_triage_status").lower()
+        if triage in ("backup", "rejected"):
+            continue
+
         if tier in LONG_TIERS:
             pri_raw = g(row, "long_priority")
         elif tier in SHORT_TIERS:
@@ -685,6 +691,7 @@ def build_meta_entry(
         "description_top": description_top,
         "tags": tags,
         "privacy": "unlisted",
+        "hook_text": get_best_quote(obj),
     }
 
 
