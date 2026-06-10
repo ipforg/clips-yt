@@ -384,7 +384,7 @@ Clips that go to YouTube will move to a "Published" folder after upload — natu
 - [x] `hook_text` added to `build_meta_entry()`
 - [x] **#0-I** — `[CLAUDE-TESTING] #0-I Poller` — triage + thumbnail watcher (flow ID: `jrdKhsUnJrIztJys`) — **BUILT + UI CONFIG DONE** (Sheets nodes replaced, credentials set)
 - [x] **#0-J** — `[CLAUDE-TESTING] #0-J Telegram Handler` — all Telegram callbacks (flow ID: `XWFG3PS1lnBHc5tN`) — **BUILT + UI CONFIG DONE** (Sheets nodes replaced, credentials set, TG confirms wired)
-- [ ] **#01-E schedule trigger** — add cron/schedule trigger to existing #01-E flow (currently manual only)
+- [x] **#01-E schedule trigger** — enabled existing schedule trigger, changed to every 15 min all days (`0 */15 * * * *`), published
 - [x] **Mac cron wrapper** — `cron_upload_approved.py` + `.sh` wrapper + launchd plist — **BUILT** (needs .env config + manual test before installing)
 - [ ] **End-to-end test** — one real clip through the full pipeline on the recording Mac
 
