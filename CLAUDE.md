@@ -10,6 +10,18 @@ You are assisting the **Inner Peace Foundation (IPF)** — a non-profit organiza
 
 ---
 
+## PROGRESS.md — mandatory updates
+
+This project has a `PROGRESS.md` in the root. It is the single source of truth for build state.
+
+- **After every build step:** Update the checklist, status table, and any stale references immediately. Do not wait to be asked.
+- **After every session:** Add a session log entry before the conversation ends.
+- **Commit with the work:** PROGRESS.md changes go in the same commit as the code they describe.
+
+If you forget, Rohan will have to remind you, which wastes time. Treat PROGRESS.md updates as part of the task, not a follow-up.
+
+---
+
 ## Workspace structure
 
 This workspace uses a layered context system:
