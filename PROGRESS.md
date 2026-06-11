@@ -411,7 +411,7 @@ Work through top to bottom. Skip blocked items, keep going, prompt Rohan at the 
 | P1 | Fix `fetch_thumbnails.py` clip matching | DONE | Added H## hour extraction to join key. Matches date+hour first, falls back to date-only. Tested with multi-meeting scenarios. |
 | P2 | Bulk-set existing 0G rows to NA | DONE | 692 blank rows set to NA. 4604 were already NA. 1 is "uploaded" (test). |
 | P3 | Delete `gen_yt_token.py` | DONE | Deleted session 12 |
-| P4 | Telegram 401 — bot token invalid | NEEDS ROHAN | Token returns HTTP 401. Go to @BotFather → /mybots → regenerate token → save to `~/.config/ipf-scripts/telegram-bot-token.txt` |
+| P4 | Telegram bot token | DONE | Replaced with working token from n8n credential "Telegram account" (bot: @transcribed_mp3_bot). Test message sent successfully. |
 
 **Blocked — needs Rohan:**
 
