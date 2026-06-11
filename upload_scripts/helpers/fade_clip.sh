@@ -16,7 +16,11 @@
 #   1  Failure / invalid arguments
 #
 # Usage:
-#   fade_clip.sh --input in.mp4 --output out.mp4 --mode in|out --duration 1.0 --fps 25
+#   fade_clip.sh --input in.mp4 --output out.mp4 --mode in|out|inout --duration 1.0 --fps 25
+#
+# For --mode inout (single-pass dual fade):
+#   fade_clip.sh --input in.mp4 --output out.mp4 --mode inout \
+#     --in-duration 1.0 --in-color black --out-duration 0.5 --out-color white --fps 25
 #
 # Optional:
 #   --ffmpeg  /path/to/ffmpeg    (or env SLICE_CLIPS_FFMPEG)
@@ -24,7 +28,7 @@
 #   --pix-fmt yuv420p            (default yuv420p)
 #   --vcodec  libx264            (default libx264)
 #   --acodec  aac                (default aac)
-#   --ab      192k               (default 192k)
+#   --ab      384k               (default 384k)
 #   --ar      48000              (default 48000)
 #   --dry-run
 #
@@ -40,12 +44,22 @@ OUTPUT=""
 MODE=""
 DURATION=""
 FPS="25"
+FADE_COLOR="black"
+NORMALIZE=false
 DRY_RUN=false
+
+# inout mode dual-fade params
+IN_DURATION=""
+IN_COLOR="black"
+OUT_DURATION=""
+OUT_COLOR="black"
 
 PIX_FMT="yuv420p"
 VCODEC="libx264"
+VCRF="18"
+VPRESET="slow"
 ACODEC="aac"
-ABITRATE="192k"
+ABITRATE="384k"
 ARATE="48000"
 
 # ----------------------------
@@ -64,22 +78,32 @@ need_cmd() {
 
 usage() {
   cat <<'EOF'
-fade_clip.sh --input IN --output OUT --mode in|out --duration SECONDS --fps FPS [options]
+fade_clip.sh --input IN --output OUT --mode in|out|inout [options]
+
+Mode in|out (single fade):
+  --duration SECONDS    Fade duration
+  --color COLOR         Fade color (default: black)
+
+Mode inout (dual fade, single encode pass):
+  --in-duration SECONDS
+  --in-color COLOR      (default: black)
+  --out-duration SECONDS
+  --out-color COLOR     (default: black)
 
 Required:
   --input IN
   --output OUT
-  --mode in|out
-  --duration SECONDS
+  --mode in|out|inout
   --fps FPS
 
 Options:
+  --normalize           Apply acompressor + loudnorm
   --ffmpeg PATH
   --ffprobe PATH
   --pix-fmt yuv420p
   --vcodec libx264
   --acodec aac
-  --ab 192k
+  --ab 384k
   --ar 48000
   --dry-run
 EOF
@@ -120,6 +144,12 @@ parse_args() {
       --acodec)   shift; ACODEC="$1"; shift ;;
       --ab)       shift; ABITRATE="$1"; shift ;;
       --ar)       shift; ARATE="$1"; shift ;;
+      --color)    shift; FADE_COLOR="$1"; shift ;;
+      --in-duration) shift; IN_DURATION="$1"; shift ;;
+      --in-color)    shift; IN_COLOR="$1"; shift ;;
+      --out-duration) shift; OUT_DURATION="$1"; shift ;;
+      --out-color)    shift; OUT_COLOR="$1"; shift ;;
+      --normalize) NORMALIZE=true; shift ;;
       --dry-run)  DRY_RUN=true; shift ;;
 
       -h|--help) usage; exit 0 ;;
@@ -129,55 +159,62 @@ parse_args() {
 }
 
 validate_inputs() {
-  [[ -n "$INPUT" && -n "$OUTPUT" && -n "$MODE" && -n "$DURATION" && -n "$FPS" ]] || {
+  [[ -n "$INPUT" && -n "$OUTPUT" && -n "$MODE" && -n "$FPS" ]] || {
     usage
     die "Missing required args"
   }
 
   [[ -f "$INPUT" ]] || die "Input not found: $INPUT"
+  [[ "$FPS" =~ ^[0-9]+$ ]] || die "Invalid --fps '$FPS' (expected integer)"
 
   case "$MODE" in
-    in|out) ;;
-    *) die "Invalid --mode '$MODE' (expected: in|out)" ;;
+    in|out)
+      [[ -n "$DURATION" ]] || die "Missing --duration for mode $MODE"
+      is_number "$DURATION" || die "Invalid --duration '$DURATION' (expected number, e.g. 1.5)"
+      ;;
+    inout)
+      [[ -n "$IN_DURATION" && -n "$OUT_DURATION" ]] || die "Mode inout requires --in-duration and --out-duration"
+      is_number "$IN_DURATION" || die "Invalid --in-duration '$IN_DURATION'"
+      is_number "$OUT_DURATION" || die "Invalid --out-duration '$OUT_DURATION'"
+      ;;
+    *) die "Invalid --mode '$MODE' (expected: in|out|inout)" ;;
   esac
-
-  is_number "$DURATION" || die "Invalid --duration '$DURATION' (expected number, e.g. 1.5)"
-  [[ "$FPS" =~ ^[0-9]+$ ]] || die "Invalid --fps '$FPS' (expected integer)"
 }
 
 # ----------------------------
 # Build filter chains
 # ----------------------------
 build_filters() {
-  # Outputs: VF AF (via stdout lines)
-  # Rules:
-  # - Always setpts/asetpts
-  # - Always fps=FPS at end of video chain
-  # - Always aresample async to keep audio stable
-  # - Fade timing:
-  #   - fade-in starts at 0
-  #   - fade-out starts at (clip_duration - DURATION), but never below 0
-  local clip_dur fade_st
+  local clip_dur fade_out_st
 
   clip_dur="$(probe_duration_seconds "$INPUT")"
   [[ -n "$clip_dur" ]] || die "Unable to probe duration for: $INPUT"
 
-  if [[ "$MODE" == "in" ]]; then
-    fade_st="0"
-  else
-    # fade_st = max(0, clip_dur - DURATION)
-    fade_st="$(awk -v dur="$clip_dur" -v d="$DURATION" 'BEGIN {s=dur-d; if(s<0)s=0; printf("%.6f", s)}')"
-  fi
-
   local vf="setpts=PTS-STARTPTS"
   local af="asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
 
-  if [[ "$MODE" == "in" ]]; then
-    vf+=",fade=t=in:st=0:d=${DURATION}"
-    af+=",afade=t=in:st=0:d=${DURATION}"
-  else
-    vf+=",fade=t=out:st=${fade_st}:d=${DURATION}"
-    af+=",afade=t=out:st=${fade_st}:d=${DURATION}"
+  case "$MODE" in
+    in)
+      vf+=",fade=t=in:st=0:d=${DURATION}:color=${FADE_COLOR}"
+      af+=",afade=t=in:st=0:d=${DURATION}"
+      ;;
+    out)
+      fade_out_st="$(awk -v dur="$clip_dur" -v d="$DURATION" 'BEGIN {s=dur-d; if(s<0)s=0; printf("%.6f", s)}')"
+      vf+=",fade=t=out:st=${fade_out_st}:d=${DURATION}:color=${FADE_COLOR}"
+      af+=",afade=t=out:st=${fade_out_st}:d=${DURATION}"
+      ;;
+    inout)
+      fade_out_st="$(awk -v dur="$clip_dur" -v d="$OUT_DURATION" 'BEGIN {s=dur-d; if(s<0)s=0; printf("%.6f", s)}')"
+      vf+=",fade=t=in:st=0:d=${IN_DURATION}:color=${IN_COLOR}"
+      vf+=",fade=t=out:st=${fade_out_st}:d=${OUT_DURATION}:color=${OUT_COLOR}"
+      af+=",afade=t=in:st=0:d=${IN_DURATION}"
+      af+=",afade=t=out:st=${fade_out_st}:d=${OUT_DURATION}"
+      ;;
+  esac
+
+  if [[ "$NORMALIZE" == "true" ]]; then
+    af+=",acompressor=threshold=-20dB:ratio=3:attack=5:release=50:makeup=2"
+    af+=",loudnorm=I=-14:TP=-1.5:LRA=11"
   fi
 
   vf+=",fps=${FPS}"
@@ -216,8 +253,10 @@ main() {
       -i "$INPUT" \
       -filter_complex "[0:v]${vf}[v];[0:a]${af}[a]" \
       -map "[v]" -map "[a]" \
-      -c:v "$VCODEC" -pix_fmt "$PIX_FMT" \
+      -c:v "$VCODEC" -crf "$VCRF" -preset "$VPRESET" -pix_fmt "$PIX_FMT" \
+      -colorspace bt709 -color_trc bt709 -color_primaries bt709 \
       -c:a "$ACODEC" -b:a "$ABITRATE" -ar "$ARATE" \
+      -movflags +faststart \
       -f mp4 \
       "$OUTPUT" || exit 1
   else
@@ -226,8 +265,10 @@ main() {
       -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=${ARATE}" \
       -filter_complex "[0:v]${vf}[v];[1:a]${af}[a]" \
       -map "[v]" -map "[a]" \
-      -c:v "$VCODEC" -pix_fmt "$PIX_FMT" \
+      -c:v "$VCODEC" -crf "$VCRF" -preset "$VPRESET" -pix_fmt "$PIX_FMT" \
+      -colorspace bt709 -color_trc bt709 -color_primaries bt709 \
       -c:a "$ACODEC" -b:a "$ABITRATE" -ar "$ARATE" \
+      -movflags +faststart \
       -f mp4 \
       "$OUTPUT" || exit 1
   fi

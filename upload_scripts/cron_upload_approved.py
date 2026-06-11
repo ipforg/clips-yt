@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-Mac cron wrapper: poll Video Production sheet for approved clips, run the
-existing upload pipeline, write results back, send Telegram notification.
+Mac cron wrapper: poll 0G VDB INGEST for approved clips, read golden record
+metadata from #0-E sheet, run the upload pipeline, write results back.
+
+Data flow:
+  0G VDB INGEST (yt_triage_status=approved) → #0-E (golden record metadata)
+  → slice video → fetch thumbnail → upload to YouTube
+  → write uploaded status to 0G VDB INGEST
+  → append row to Video Production sheet
+  → Telegram notification
 
 Designed to be called every 15 minutes by launchd via cron_upload_approved.sh.
-
-Requires:
-  - google-api-python-client, google-auth, google-auth-oauthlib (in venv)
-  - ffmpeg, jq (on PATH)
-  - Source recording MP4s in IPF_RECORDINGS_SOURCE_DIR
-  - OAuth tokens: bridge_token.json (sheets/drive read), sheets_token.json (sheets write)
-  - YouTube OAuth: ~/.config/ipf-scripts/youtube-token.json
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.request import Request, urlopen
@@ -54,9 +55,17 @@ IPF_CONFIG_DIR = Path.home() / ".config" / "ipf-scripts"
 TELEGRAM_TOKEN_FILE = IPF_CONFIG_DIR / "telegram-bot-token.txt"
 LOG_FILE = IPF_CONFIG_DIR / "cron_upload.log"
 
-SHEET_ID = "1rRVGR_vckaZQrzpmiFn1TuOE2Zg5MTWn-WXV4MOOoZY"
-SHEET_TAB = "Video Production"
+# 0G VDB INGEST + Video Production live in the same workbook
+OG_SHEET_ID = "1rRVGR_vckaZQrzpmiFn1TuOE2Zg5MTWn-WXV4MOOoZY"
+OG_TAB = "0G VDB INGEST"
+VP_TAB = "Video Production"
+
+# #0-E golden record lives in the YT TS Flow Tracking workbook (same as PRE-YT)
+MASTERING_SHEET_ID = "1g_grBz44E6f8j32VKEa-tIcs7lcUWKjnkdfl5__5Zho"
+MASTERING_TAB = "#0-E Polish_AEO_Meta"
+
 TELEGRAM_CHAT_ID = "7622697587"
+DEFAULT_TAGS_FILE = REPO_ROOT / "data" / "youtube_default_tags.txt"
 
 READ_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets.readonly",
@@ -64,27 +73,24 @@ READ_SCOPES = [
 ]
 WRITE_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
-# Reuse the same Drive folder IDs and local JSON path as generate_launch_ndjson.py
-DRIVE_FOLDER_BACKLOG = "1s2mqvFgHun-rVpoQhclPqrLz38KSVn8H"
-DRIVE_FOLDER_NEW = "1LSFO1IWmqhhZMBs6kSIXbQgs6bcpTq25"
-DEFAULT_LOCAL_JSONS = PIPELINE_DIR / "0g_jsons"
-DEFAULT_TAGS_FILE = REPO_ROOT / "data" / "youtube_default_tags.txt"
-
 DATE_HOUR_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[_ ]H(\d{2})")
 VIDEO_ID_RE = re.compile(r"video id: ([A-Za-z0-9_-]+)")
 
-# Slice buffer settings (match run_launch_pipeline.sh)
 SLICE_ENV = {
-    "SLICE_CLIPS_CLIP_START_BUFFER_SEC": "5",
-    "SLICE_CLIPS_CLIP_END_BUFFER_SEC": "5",
+    "SLICE_CLIPS_CLIP_START_BUFFER_SEC": "1",
+    "SLICE_CLIPS_CLIP_END_BUFFER_SEC": "1",
     "SLICE_CLIPS_HOOK_START_BUFFER_SEC": "0",
-    "SLICE_CLIPS_HOOK_END_BUFFER_SEC": "0",
+    "SLICE_CLIPS_HOOK_END_BUFFER_SEC": "0.5",
+    "SLICE_CLIPS_HOOK_TO_MAIN_TRANSITION": "dip",
+    "SLICE_CLIPS_HOOK_TO_MAIN_DIP_OUT_SEC": "0.5",
+    "SLICE_CLIPS_HOOK_TO_MAIN_DIP_IN_SEC": "0.5",
+    "SLICE_CLIPS_HOOK_TO_MAIN_DIP_COLOR": "white",
 }
 
 log = logging.getLogger("cron_upload_approved")
 
 # ---------------------------------------------------------------------------
-# Auth (mirrors generate_launch_ndjson.py)
+# Auth
 # ---------------------------------------------------------------------------
 
 
@@ -122,15 +128,27 @@ def get_write_credentials() -> Credentials:
 
 
 # ---------------------------------------------------------------------------
-# Sheet reading
+# Sheet reading — 0G VDB INGEST
 # ---------------------------------------------------------------------------
+
+
+def _row_getter(headers: list[str], row: list):
+    col = {h: i for i, h in enumerate(headers)}
+
+    def g(name: str) -> str:
+        idx = col.get(name)
+        if idx is None or idx >= len(row):
+            return ""
+        return str(row[idx]).strip()
+
+    return g
 
 
 def find_approved_clips(sheets_svc) -> list[dict]:
     result = (
         sheets_svc.spreadsheets()
         .values()
-        .get(spreadsheetId=SHEET_ID, range=f"'{SHEET_TAB}'")
+        .get(spreadsheetId=OG_SHEET_ID, range=f"'{OG_TAB}'")
         .execute()
     )
     rows = result.get("values", [])
@@ -140,158 +158,114 @@ def find_approved_clips(sheets_svc) -> list[dict]:
     headers = rows[0]
     col = {h: i for i, h in enumerate(headers)}
 
-    required = ("clip_id", "yt_triage_status")
-    for r in required:
-        if r not in col:
-            log.error("Missing required column: %s", r)
-            return []
-
-    def g(row: list, name: str) -> str:
-        idx = col.get(name)
-        if idx is None or idx >= len(row):
-            return ""
-        return str(row[idx]).strip()
+    if "yt_triage_status" not in col:
+        log.error("Column 'yt_triage_status' not found on '%s' — add it to the sheet first", OG_TAB)
+        return []
 
     approved = []
-    for row_idx, row in enumerate(rows[1:], start=2):  # 1-indexed, row 1 is header
-        if g(row, "yt_triage_status").lower() != "approved":
+    for row_idx, row in enumerate(rows[1:], start=2):
+        g = _row_getter(headers, row)
+
+        if g("yt_triage_status").lower() != "approved":
             continue
 
-        clip_id = g(row, "clip_id")
-        if not clip_id:
+        filename = g("filename")
+        if not filename:
             continue
 
         approved.append({
-            "clip_id": clip_id,
-            "row_number": row_idx,
-            "title": g(row, "title"),
-            "star_rating": g(row, "star_rating"),
-            "duration_seconds": g(row, "duration_seconds"),
-            "content_pillar": g(row, "content_pillar"),
-            "seo_meta_title": g(row, "seo_meta_title"),
-            "search_phrase": g(row, "search_phrase"),
-            "atomic_summary": g(row, "atomic_summary"),
-            "teaching_keywords": g(row, "teaching_keywords"),
-            "launch_tier": g(row, "launch_tier"),
+            "og_row": row_idx,
+            "filename": filename,
+            "drive_file_id": g("drive_file_id"),
+            "recording_date": g("recording_date"),
+            "status": g("status"),
         })
 
-    log.info("Found %d approved clip(s) in sheet", len(approved))
+    log.info("Found %d approved clip(s) in %s", len(approved), OG_TAB)
     return approved
 
 
+def get_og_headers(sheets_svc) -> list[str]:
+    result = (
+        sheets_svc.spreadsheets()
+        .values()
+        .get(spreadsheetId=OG_SHEET_ID, range=f"'{OG_TAB}'!1:1")
+        .execute()
+    )
+    rows = result.get("values", [])
+    return rows[0] if rows else []
+
+
 # ---------------------------------------------------------------------------
-# JSON matching (same logic as generate_launch_ndjson.py)
+# Sheet reading — #0-E golden record
 # ---------------------------------------------------------------------------
 
 
-def extract_date_hour(text: str) -> Optional[str]:
-    m = DATE_HOUR_RE.search(text)
-    if not m:
-        return None
-    return f"{m.group(1)}_H{m.group(2)}"
+def load_mastering_data(sheets_svc) -> dict[str, dict]:
+    result = (
+        sheets_svc.spreadsheets()
+        .values()
+        .get(spreadsheetId=MASTERING_SHEET_ID, range=f"'{MASTERING_TAB}'")
+        .execute()
+    )
+    rows = result.get("values", [])
+    if not rows:
+        log.warning("No data in %s — cannot get golden record metadata", MASTERING_TAB)
+        return {}
+
+    headers = rows[0]
+    index: dict[str, dict] = {}
+
+    for row in rows[1:]:
+        g = _row_getter(headers, row)
+        file_name = g("file_name")
+        if not file_name:
+            continue
+        entry = {h: g(h) for h in headers}
+        index[file_name] = entry
+
+    log.info("Loaded %d golden record rows from %s", len(index), MASTERING_TAB)
+    return index
 
 
-def normalise_clip_obj(obj: dict) -> dict:
-    if "new_start_timestamp" in obj:
-        return obj
-    meta_clip = obj.get("metadata", {}).get("clip", {})
-    meta_video = obj.get("metadata", {}).get("video", {})
-    if meta_clip.get("start_time") and meta_clip.get("end_time"):
-        return {
-            **obj,
-            "new_start_timestamp": meta_clip["start_time"],
-            "new_end_timestamp": meta_clip["end_time"],
-            "file_name": obj.get("file_name", ""),
-            "production_filename": obj.get("production_filename", ""),
-            "seo_meta_title_candidate": meta_video.get("title_short", ""),
-            "star_rating": obj.get("star_rating", meta_clip.get("rating", "")),
-        }
-    return obj
+def match_to_golden_record(og_filename: str, mastering_index: dict[str, dict]) -> Optional[dict]:
+    """Match 0G filename to #0-E row.
 
+    0G format:  2026-06-06_H09 ~ pre-yt.ts ~ Title ~ NO_YT_ID ~ 4.5 ~ 3m24s
+    0E format:  2026-06-06_H09 ~ pre-yt.ts ~ Title ~ NO_YT_ID
+    The 0E file_name is a prefix of the 0G filename (minus rating + duration).
+    """
+    # Exact match
+    if og_filename in mastering_index:
+        return mastering_index[og_filename]
 
-def normalize_text(text: str) -> str:
-    text = text.lower()
-    text = re.sub(r"[^\w\s]", "", text)
-    return re.sub(r"\s+", " ", text).strip()
+    # 0E file_name is prefix of 0G filename
+    for fn_0e, data in mastering_index.items():
+        if og_filename.startswith(fn_0e):
+            return data
 
+    # Fallback: match session_id + title (first 3 tilde-segments)
+    og_parts = [s.strip() for s in og_filename.split(" ~ ")]
+    if len(og_parts) >= 3:
+        og_key = (og_parts[0], og_parts[2].lower())
+        for fn_0e, data in mastering_index.items():
+            parts_0e = [s.strip() for s in fn_0e.split(" ~ ")]
+            if len(parts_0e) >= 3:
+                key_0e = (parts_0e[0], parts_0e[2].lower())
+                if og_key == key_0e:
+                    return data
 
-def match_clip_in_json(clip_id: str, json_data: list[dict]) -> Optional[dict]:
-    for obj in json_data:
-        fn = obj.get("file_name", "")
-        if fn and clip_id.startswith(fn):
-            return normalise_clip_obj(obj)
-    parts_id = [s.strip() for s in clip_id.split("~")]
-    for obj in json_data:
-        fn = obj.get("file_name", "")
-        parts_fn = [s.strip() for s in fn.split("~")]
-        if (
-            len(parts_id) >= 3
-            and len(parts_fn) >= 3
-            and parts_id[0] == parts_fn[0]
-            and parts_id[2].lower() == parts_fn[2].lower()
-        ):
-            return normalise_clip_obj(obj)
     return None
 
 
-def index_local_jsons(local_dir: Path) -> dict[str, list[dict]]:
-    index: dict[str, list[dict]] = {}
-    if not local_dir.is_dir():
-        return index
-    for fpath in local_dir.iterdir():
-        if not fpath.is_file():
-            continue
-        dh = extract_date_hour(fpath.name)
-        if not dh:
-            continue
-        try:
-            data = json.loads(fpath.read_text(encoding="utf-8"))
-            if not isinstance(data, list):
-                data = [data]
-            index.setdefault(dh, []).extend(data)
-        except (json.JSONDecodeError, OSError):
-            pass
-    return index
-
-
-def list_drive_folder(drive_svc) -> dict[str, list[dict]]:
-    index: dict[str, list[dict]] = {}
-    for folder_id in (DRIVE_FOLDER_BACKLOG, DRIVE_FOLDER_NEW):
-        page_token = None
-        while True:
-            resp = (
-                drive_svc.files()
-                .list(
-                    q=f"'{folder_id}' in parents and trashed = false",
-                    fields="nextPageToken, files(id, name)",
-                    pageSize=1000,
-                    pageToken=page_token,
-                )
-                .execute()
-            )
-            for f in resp.get("files", []):
-                dh = extract_date_hour(f["name"])
-                if dh:
-                    index.setdefault(dh, []).append(f)
-            page_token = resp.get("nextPageToken")
-            if not page_token:
-                break
-    return index
-
-
-def download_json(drive_svc, file_id: str):
-    content = drive_svc.files().get_media(fileId=file_id).execute()
-    if isinstance(content, bytes):
-        content = content.decode("utf-8")
-    return json.loads(content)
-
-
 # ---------------------------------------------------------------------------
-# NDJSON / meta builders (same logic as generate_launch_ndjson.py)
+# Hook timestamp matching (from corrected_text in #0-E)
 # ---------------------------------------------------------------------------
 
 MIN_HOOK_CLIP_SECS = 120
+MIN_HOOK_SECS = 10
 MAX_HOOK_SECS = 20
+MIN_HOOK_OFFSET_SECS = 25
 
 
 def ts_to_secs(ts: str) -> float:
@@ -301,6 +275,12 @@ def ts_to_secs(ts: str) -> float:
 
 def strip_ms(ts: str) -> str:
     return ts.split(".")[0] if "." in ts else ts
+
+
+def normalize_text(text: str) -> str:
+    text = text.lower()
+    text = re.sub(r"[^\w\s]", "", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def parse_transcript(corrected_text: str) -> list[tuple[str, str]]:
@@ -353,8 +333,8 @@ def match_quote_in_transcript(
     return (start_idx, end_idx)
 
 
-def get_best_quote(obj: dict) -> str:
-    qc_raw = obj.get("quote_candidates", "")
+def get_best_quote(gr: dict) -> str:
+    qc_raw = gr.get("quote_candidates", "")
     if qc_raw:
         try:
             qc = json.loads(qc_raw) if isinstance(qc_raw, str) else qc_raw
@@ -362,14 +342,14 @@ def get_best_quote(obj: dict) -> str:
                 return str(qc[0])
         except (json.JSONDecodeError, TypeError):
             pass
-    return obj.get("social_media_hook", "")
+    return gr.get("social_media_hook", "")
 
 
-def find_hook_timestamps(obj: dict) -> tuple[str | None, str | None]:
-    corrected_text = obj.get("corrected_text", "")
+def find_hook_timestamps(gr: dict) -> tuple[str | None, str | None]:
+    corrected_text = gr.get("corrected_text", "")
     if not corrected_text:
         return None, None
-    dur = obj.get("duration_seconds", 0)
+    dur = gr.get("duration_seconds", 0)
     if isinstance(dur, str):
         try:
             dur = int(dur)
@@ -382,7 +362,7 @@ def find_hook_timestamps(obj: dict) -> tuple[str | None, str | None]:
         return None, None
 
     candidates: list[str] = []
-    qc_raw = obj.get("quote_candidates", "")
+    qc_raw = gr.get("quote_candidates", "")
     if qc_raw:
         try:
             qc = json.loads(qc_raw) if isinstance(qc_raw, str) else qc_raw
@@ -390,7 +370,7 @@ def find_hook_timestamps(obj: dict) -> tuple[str | None, str | None]:
                 candidates.extend(str(q) for q in qc if q)
         except (json.JSONDecodeError, TypeError):
             pass
-    smh = obj.get("social_media_hook", "")
+    smh = gr.get("social_media_hook", "")
     if smh:
         candidates.append(smh)
     if not candidates:
@@ -405,26 +385,26 @@ def find_hook_timestamps(obj: dict) -> tuple[str | None, str | None]:
         if end_idx + 1 < len(transcript):
             hook_end = strip_ms(transcript[end_idx + 1][0])
         else:
-            hook_end = strip_ms(obj.get("new_end_timestamp", transcript[end_idx][0]))
+            hook_end = strip_ms(gr.get("new_end_timestamp", transcript[end_idx][0]))
+        hook_dur = ts_to_secs(hook_end) - ts_to_secs(hook_start)
+        if hook_dur < MIN_HOOK_SECS:
+            for i in range(end_idx + 2, min(end_idx + 20, len(transcript))):
+                hook_end = strip_ms(transcript[i][0])
+                if ts_to_secs(hook_end) - ts_to_secs(hook_start) >= MIN_HOOK_SECS:
+                    break
         hook_dur = ts_to_secs(hook_end) - ts_to_secs(hook_start)
         if hook_dur <= MAX_HOOK_SECS:
+            clip_start_secs = ts_to_secs(strip_ms(gr["new_start_timestamp"]))
+            if ts_to_secs(hook_start) - clip_start_secs < MIN_HOOK_OFFSET_SECS:
+                continue
             return hook_start, hook_end
 
-    for candidate in candidates:
-        match = match_quote_in_transcript(candidate, transcript)
-        if not match:
-            continue
-        start_idx, _ = match
-        hook_start = strip_ms(transcript[start_idx][0])
-        for i in range(start_idx + 1, min(start_idx + 15, len(transcript))):
-            ts = strip_ms(transcript[i][0])
-            if ts_to_secs(ts) - ts_to_secs(hook_start) >= 10:
-                return hook_start, ts
-        if start_idx + 1 < len(transcript):
-            return hook_start, strip_ms(transcript[start_idx + 1][0])
-        return hook_start, hook_start
-
     return None, None
+
+
+# ---------------------------------------------------------------------------
+# Build NDJSON + meta from golden record
+# ---------------------------------------------------------------------------
 
 
 def parse_keywords(raw: str) -> list[str]:
@@ -449,48 +429,56 @@ def load_default_tags(path: Path) -> list[str]:
     ]
 
 
-def build_ndjson_line(clip: dict, obj: dict, title: str) -> dict:
-    hook_start, hook_end = find_hook_timestamps(obj)
+def build_ndjson_line(gr: dict, title: str) -> dict:
+    hook_start, hook_end = find_hook_timestamps(gr)
     return {
-        "id": obj.get("production_filename") or clip["clip_id"],
-        "clip_start": strip_ms(obj["new_start_timestamp"]),
-        "clip_end": strip_ms(obj["new_end_timestamp"]),
+        "id": gr.get("production_filename") or gr.get("file_name", ""),
+        "clip_start": strip_ms(gr["new_start_timestamp"]),
+        "clip_end": strip_ms(gr["new_end_timestamp"]),
         "hook_start": hook_start,
         "hook_end": hook_end,
         "video_title": title,
     }
 
 
-def build_meta_entry(clip: dict, obj: dict, default_tags: list[str]) -> dict:
-    title = (
-        clip["seo_meta_title"]
-        or obj.get("seo_meta_title_candidate", "")
-        or clip["title"]
-        or "Untitled"
-    )
+def build_meta_entry(gr: dict, default_tags: list[str]) -> dict:
+    fn_parts = gr.get("file_name", "").split(" ~ ")
+    fn_title = fn_parts[2] if len(fn_parts) > 2 else ""
+    title = gr.get("seo_meta_title_candidate", "") or fn_title or "Untitled"
+
     desc_parts = []
-    if clip["search_phrase"]:
-        desc_parts.append(clip["search_phrase"])
-    summary = clip["atomic_summary"] or obj.get("atomic_summary", "")
-    if summary:
-        desc_parts.append(summary)
+    if gr.get("search_phrase"):
+        desc_parts.append(gr["search_phrase"])
+    if gr.get("atomic_summary"):
+        desc_parts.append(gr["atomic_summary"])
     description_top = "\n\n".join(desc_parts) if desc_parts else title
 
-    tags = list(default_tags)
-    if clip["content_pillar"]:
-        tags.append(clip["content_pillar"])
-    kw = clip["teaching_keywords"] or obj.get("teaching_keywords", "")
-    tags.extend(parse_keywords(kw))
+    tags: list[str] = []
+    if gr.get("content_pillar"):
+        tags.append(gr["content_pillar"])
+    tags.extend(parse_keywords(gr.get("teaching_keywords", "")))
     seen: set[str] = set()
     tags = [t for t in tags if not (t in seen or seen.add(t))]  # type: ignore[func-returns-value]
+    tags = [t.replace("&", "and").replace("<", "").replace(">", "") for t in tags]
+
+    MAX_CUSTOM_TAG_CHARS = 55
+    trimmed: list[str] = []
+    chars = 0
+    for t in tags:
+        add = len(t) + (1 if trimmed else 0)
+        if chars + add > MAX_CUSTOM_TAG_CHARS:
+            break
+        trimmed.append(t)
+        chars += add
+    tags = trimmed
 
     return {
-        "id": obj.get("production_filename", clip["clip_id"]),
+        "id": gr.get("production_filename") or gr.get("file_name", ""),
         "title": title,
         "description_top": description_top,
         "tags": tags,
         "privacy": "unlisted",
-        "hook_text": get_best_quote(obj),
+        "hook_text": get_best_quote(gr),
     }
 
 
@@ -499,13 +487,41 @@ def build_meta_entry(clip: dict, obj: dict, default_tags: list[str]) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def extract_date_hour(text: str) -> Optional[str]:
+    m = DATE_HOUR_RE.search(text)
+    if not m:
+        return None
+    return f"{m.group(1)}_H{m.group(2)}"
+
+
 def find_source_video(recordings_dir: Path, stamp: str) -> Optional[Path]:
+    video_exts = (".mp4", ".ts", ".mkv")
+    # Try exact prefix match first (e.g. file starts with "2026-06-06 H09")
     for f in recordings_dir.iterdir():
         if not f.is_file():
             continue
-        if f.name.startswith(stamp) and f.suffix.lower() in (".mp4", ".ts", ".mkv"):
+        if f.name.startswith(stamp) and f.suffix.lower() in video_exts:
             if "{" not in f.name:
                 return f
+
+    # Fallback: match date from filename + hour from file creation metadata
+    parts = stamp.split(" H")
+    if len(parts) != 2:
+        return None
+    date_part, hour_part = parts[0], parts[1]
+
+    for f in recordings_dir.iterdir():
+        if not f.is_file():
+            continue
+        if not f.name.startswith(date_part):
+            continue
+        if f.suffix.lower() not in video_exts:
+            continue
+        if "{" in f.name:
+            continue
+        created = datetime.fromtimestamp(f.stat().st_birthtime)
+        if f"{created.hour:02d}" == hour_part:
+            return f
     return None
 
 
@@ -515,21 +531,19 @@ def find_source_video(recordings_dir: Path, stamp: str) -> Optional[Path]:
 
 
 def run_pipeline_for_clip(
-    clip: dict,
+    og_clip: dict,
+    gr: dict,
     ndjson_line: dict,
     meta_entry: dict,
     recordings_dir: Path,
 ) -> Optional[str]:
-    """Run slice -> trim -> fetch thumb -> upload for one clip.
-    Returns YouTube video ID on success, None on failure."""
-
-    clip_id = clip["clip_id"]
-    dh = extract_date_hour(clip_id)
+    og_filename = og_clip["filename"]
+    dh = extract_date_hour(og_filename)
     if not dh:
-        log.error("Cannot extract date_hour from clip_id: %s", clip_id[:80])
+        log.error("Cannot extract date_hour from filename: %s", og_filename[:80])
         return None
 
-    stamp = dh.replace("_", " ")  # "2025-10-01_H20" -> "2025-10-01 H20"
+    stamp = dh.replace("_", " ")
 
     source_video = find_source_video(recordings_dir, stamp)
     if not source_video:
@@ -539,20 +553,18 @@ def run_pipeline_for_clip(
     with tempfile.TemporaryDirectory(prefix="ipf_cron_") as tmpdir:
         tmp = Path(tmpdir)
 
-        # Write NDJSON
         ndjson_path = tmp / "batch.ndjson"
         ndjson_path.write_text(
             json.dumps(ndjson_line, ensure_ascii=False) + "\n", encoding="utf-8"
         )
 
-        # Write meta
         meta_path = tmp / "batch_meta.json"
         meta_path.write_text(
             json.dumps([meta_entry], indent=2, ensure_ascii=False), encoding="utf-8"
         )
 
         # Step 1: Slice
-        log.info("Slicing clip: %s", clip_id[:60])
+        log.info("Slicing clip...")
         env = {**os.environ, **SLICE_ENV}
         result = subprocess.run(
             [
@@ -562,13 +574,12 @@ def run_pipeline_for_clip(
                 "--clips", str(ndjson_path),
                 str(source_video),
             ],
-            capture_output=True, text=True, env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
         )
         if result.returncode != 0:
-            log.error("Slice failed for %s:\n%s", clip_id[:60], result.stderr[-500:])
+            log.error("Slice failed:\n%s", result.stderr[-500:])
             return None
 
-        # Find sliced output file: "STAMP {clip_id} TITLE.mp4"
         prod_id = ndjson_line["id"]
         sliced_file = None
         for f in recordings_dir.iterdir():
@@ -576,19 +587,16 @@ def run_pipeline_for_clip(
                 continue
             if not f.name.startswith(stamp):
                 continue
-            if "{" not in f.name:
-                continue
-            if prod_id in f.name:
+            if "{" in f.name and prod_id in f.name:
                 sliced_file = f
                 break
         if not sliced_file:
-            # Broader fallback: any clip file matching the stamp
             for f in recordings_dir.iterdir():
                 if f.is_file() and f.name.startswith(stamp) and "{" in f.name and f.suffix.lower() == ".mp4":
                     sliced_file = f
                     break
         if not sliced_file:
-            log.error("No sliced output found for %s", clip_id[:60])
+            log.error("No sliced output found")
             return None
         log.info("Sliced: %s", sliced_file.name)
 
@@ -596,9 +604,8 @@ def run_pipeline_for_clip(
         log.info("Trimming silence...")
         subprocess.run(
             [str(TRIMMER_SH), str(sliced_file)],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
-        # Non-fatal if trim fails
 
         # Step 3: Fetch thumbnail
         log.info("Fetching thumbnail...")
@@ -610,7 +617,6 @@ def run_pipeline_for_clip(
             ],
             capture_output=True, text=True,
         )
-        # Re-read meta in case thumbnail_path was added
         meta_updated = json.loads(meta_path.read_text(encoding="utf-8"))
         thumb_path = meta_updated[0].get("thumbnail_path", "") if meta_updated else ""
 
@@ -633,12 +639,11 @@ def run_pipeline_for_clip(
         if thumb_path and Path(thumb_path).exists():
             upload_args += ["--thumbnail", thumb_path]
 
-        result = subprocess.run(upload_args, capture_output=True, text=True)
+        result = subprocess.run(upload_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if result.returncode != 0:
-            log.error("Upload failed for %s:\n%s", clip_id[:60], result.stderr[-500:])
+            log.error("Upload failed (rc=%d):\nstdout: %s\nstderr: %s", result.returncode, result.stdout[-500:], result.stderr[-500:])
             return None
 
-        # Parse video ID from output
         output = result.stdout + result.stderr
         m = VIDEO_ID_RE.search(output)
         if not m:
@@ -646,56 +651,13 @@ def run_pipeline_for_clip(
             return None
 
         video_id = m.group(1)
-        log.info("Upload complete: %s -> https://youtube.com/watch?v=%s", clip_id[:50], video_id)
+        log.info("Upload complete: https://youtube.com/watch?v=%s", video_id)
         return video_id
 
 
 # ---------------------------------------------------------------------------
 # Sheet writeback
 # ---------------------------------------------------------------------------
-
-
-def write_upload_result(sheets_write_svc, row_number: int, video_id: str, headers: list[str]) -> None:
-    col = {h: i for i, h in enumerate(headers)}
-
-    updates = []
-
-    # yt_triage_status -> "uploaded"
-    if "yt_triage_status" in col:
-        col_letter = _col_to_letter(col["yt_triage_status"])
-        updates.append({
-            "range": f"'{SHEET_TAB}'!{col_letter}{row_number}",
-            "values": [["uploaded"]],
-        })
-
-    # yt_video_id -> video ID
-    if "yt_video_id" in col:
-        col_letter = _col_to_letter(col["yt_video_id"])
-        updates.append({
-            "range": f"'{SHEET_TAB}'!{col_letter}{row_number}",
-            "values": [[video_id]],
-        })
-
-    # yt_status -> "uploaded" (existing column)
-    if "yt_status" in col:
-        col_letter = _col_to_letter(col["yt_status"])
-        updates.append({
-            "range": f"'{SHEET_TAB}'!{col_letter}{row_number}",
-            "values": [["uploaded"]],
-        })
-
-    if not updates:
-        log.warning("No columns to update — check sheet headers")
-        return
-
-    sheets_write_svc.spreadsheets().values().batchUpdate(
-        spreadsheetId=SHEET_ID,
-        body={
-            "valueInputOption": "USER_ENTERED",
-            "data": updates,
-        },
-    ).execute()
-    log.info("Sheet updated: row %d → uploaded, video_id=%s", row_number, video_id)
 
 
 def _col_to_letter(idx: int) -> str:
@@ -708,15 +670,125 @@ def _col_to_letter(idx: int) -> str:
     return result
 
 
-def get_sheet_headers(sheets_svc) -> list[str]:
-    result = (
-        sheets_svc.spreadsheets()
-        .values()
-        .get(spreadsheetId=SHEET_ID, range=f"'{SHEET_TAB}'!1:1")
-        .execute()
-    )
-    rows = result.get("values", [])
-    return rows[0] if rows else []
+def update_og_status(sheets_write_svc, og_row: int, og_headers: list[str], video_id: str) -> None:
+    col = {h: i for i, h in enumerate(og_headers)}
+    updates = []
+
+    if "yt_triage_status" in col:
+        letter = _col_to_letter(col["yt_triage_status"])
+        updates.append({
+            "range": f"'{OG_TAB}'!{letter}{og_row}",
+            "values": [["uploaded"]],
+        })
+
+    if "yt_video_id" in col:
+        letter = _col_to_letter(col["yt_video_id"])
+        updates.append({
+            "range": f"'{OG_TAB}'!{letter}{og_row}",
+            "values": [[video_id]],
+        })
+
+    if updates:
+        sheets_write_svc.spreadsheets().values().batchUpdate(
+            spreadsheetId=OG_SHEET_ID,
+            body={"valueInputOption": "USER_ENTERED", "data": updates},
+        ).execute()
+        log.info("0G VDB INGEST row %d → uploaded, video_id=%s", og_row, video_id)
+
+
+def append_to_video_production(sheets_write_svc, gr: dict, video_id: str) -> None:
+    """Append a row to Video Production with available golden record fields."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    # Build clip_id from 0E file_name (matches the format Video Production expects)
+    file_name = gr.get("file_name", "")
+    star = gr.get("star_rating", "")
+    dur_s = gr.get("duration_seconds", "")
+    dur_display = ""
+    if dur_s:
+        try:
+            secs = int(dur_s)
+            dur_display = f"{secs // 60}m{secs % 60:02d}s"
+        except (ValueError, TypeError):
+            pass
+    clip_id = f"{file_name} ~ {star} ~ {dur_display}" if star else file_name
+
+    # Map #0-E fields to Video Production columns (64 columns, exact order)
+    row = [
+        now,                                          # cut_date (A)
+        clip_id,                                      # clip_id (B)
+        gr.get("seo_meta_title_candidate", ""),        # title (C)
+        star,                                         # star_rating (D)
+        dur_s,                                        # duration_seconds (E)
+        "",                                           # destination (F) — computed
+        "",                                           # editorial_tier (G) — computed
+        gr.get("content_pillar", ""),                   # content_pillar (H)
+        gr.get("quote_candidates", ""),                # quote_candidates (I)
+        gr.get("personal_narrative", ""),               # personal_narrative (J)
+        gr.get("narrative_theme", ""),                  # narrative_theme (K)
+        "",                                           # long_priority (L) — computed
+        "",                                           # short_priority (M) — computed
+        gr.get("trigger_warning", ""),                  # trigger_warning (N)
+        gr.get("dharma_density", ""),                   # dharma_density (O)
+        "",                                           # launch_tier (P) — computed
+        "",                                           # is_hero (Q) — computed
+        "",                                           # cluster_id (R) — computed
+        "",                                           # quality_flag (S) — computed
+        "",                                           # quality_note (T) — computed
+        "",                                           # warnings (U)
+        "",                                           # audio_clipping (V)
+        "",                                           # video_quality_grade (W)
+        "",                                           # video_resolution (X)
+        "",                                           # dup_flag (Y) — computed
+        gr.get("mastered_at", now).split(" ")[0] if gr.get("mastered_at") else "",  # source_date (Z)
+        gr.get("teaching_type", ""),                   # teaching_type (AA)
+        gr.get("seeker_level", ""),                     # seeker_level (AB)
+        gr.get("thematic_anchor", ""),                  # thematic_anchor (AC)
+        gr.get("atomic_summary", ""),                   # atomic_summary (AD)
+        gr.get("search_phrase", ""),                    # search_phrase (AE)
+        gr.get("aeo_snippet_question", ""),             # aeo_snippet_question (AF)
+        gr.get("seo_meta_title_candidate", ""),         # seo_meta_title (AG)
+        gr.get("teaching_keywords", ""),                # teaching_keywords (AH)
+        gr.get("audience_question_text", ""),           # audience_question_text (AI)
+        gr.get("social_media_hook", ""),                # social_media_hook (AJ)
+        "",                                           # audio_quality_grade (AK) — broken
+        "",                                           # stitch_viable (AL)
+        "",                                           # stitch_priority (AM)
+        "",                                           # stitch_note (AN)
+        gr.get("production_vibe", ""),                  # production_vibe_intensity (AO)
+        "",                                           # 0d_reason (AP)
+        "",                                           # cut_status (AQ)
+        "",                                           # cut_file_size_mb (AR)
+        "",                                           # resolve_batch (AS)
+        "",                                           # resolve_status (AT)
+        "",                                           # render_date (AU)
+        "uploaded",                                   # yt_status (AV)
+        video_id,                                     # yt_video_id (AW)
+        "",                                           # blog_status (AX)
+        "",                                           # book_candidate (AY)
+        "",                                           # audio_lufs (AZ)
+        "",                                           # audio_snr_db (BA)
+        "",                                           # video_fps (BB)
+        "",                                           # video_codec (BC)
+        "",                                           # video_bitrate_kbps (BD)
+        "",                                           # video_blockiness (BE)
+        "",                                           # audio_codec (BF)
+        "",                                           # audio_sample_rate (BG)
+        "",                                           # audio_channels (BH)
+        "",                                           # notes (BI)
+        "",                                           # hold_rank (BJ) — computed
+        "uploaded",                                   # yt_triage_status (BK)
+        "",                                           # yt_triage_reason (BL)
+    ]
+
+    sheets_write_svc.spreadsheets().values().append(
+        spreadsheetId=OG_SHEET_ID,
+        range=f"'{VP_TAB}'!A:A",
+        valueInputOption="USER_ENTERED",
+        insertDataOption="INSERT_ROWS",
+        body={"values": [row]},
+    ).execute()
+    log.info("Appended row to Video Production for %s", video_id)
 
 
 # ---------------------------------------------------------------------------
@@ -759,7 +831,6 @@ def send_telegram(video_id: str, title: str) -> None:
 
 
 def resolve_recordings_dir() -> Optional[Path]:
-    # Check .env in script dir
     env_file = SCRIPT_DIR / ".env"
     if env_file.exists():
         for line in env_file.read_text(encoding="utf-8").splitlines():
@@ -772,7 +843,6 @@ def resolve_recordings_dir() -> Optional[Path]:
             if key == "IPF_RECORDINGS_SOURCE_DIR" and val and val != "/path/to/your/source":
                 return Path(val)
 
-    # Check environment
     env_val = os.environ.get("IPF_RECORDINGS_SOURCE_DIR", "")
     if env_val:
         return Path(env_val)
@@ -804,31 +874,30 @@ def main() -> int:
     log.info("=== Cron upload run starting ===")
     log.info("Recordings dir: %s", recordings_dir)
 
-    # Auth
+    # Auth (read)
     log.info("Authenticating (read)...")
     read_creds = get_read_credentials()
     sheets_svc = build("sheets", "v4", credentials=read_creds)
-    drive_svc = build("drive", "v3", credentials=read_creds)
 
-    # Find approved clips
+    # Find approved clips in 0G VDB INGEST
     approved = find_approved_clips(sheets_svc)
     if not approved:
         log.info("No approved clips — nothing to do")
         return 0
 
-    # Get sheet headers for writeback
-    headers = get_sheet_headers(sheets_svc)
+    # Get 0G headers for writeback
+    og_headers = get_og_headers(sheets_svc)
 
-    # Index JSON sources
-    log.info("Indexing local JSONs...")
-    local_index = index_local_jsons(DEFAULT_LOCAL_JSONS)
-    log.info("Indexing Drive folders...")
-    drive_index = list_drive_folder(drive_svc)
+    # Load #0-E golden record
+    log.info("Loading golden record from %s...", MASTERING_TAB)
+    mastering_index = load_mastering_data(sheets_svc)
+    if not mastering_index:
+        log.error("Cannot proceed without golden record data")
+        return 1
 
     default_tags = load_default_tags(DEFAULT_TAGS_FILE)
-    json_cache: dict[str, list[dict]] = {}
 
-    # Auth for writes (only if we have approved clips)
+    # Auth (write)
     log.info("Authenticating (write)...")
     write_creds = get_write_credentials()
     sheets_write_svc = build("sheets", "v4", credentials=write_creds)
@@ -836,65 +905,47 @@ def main() -> int:
     uploaded = 0
     failed = 0
 
-    for i, clip in enumerate(approved, 1):
-        clip_id = clip["clip_id"]
-        log.info("--- Clip %d/%d: %s ---", i, len(approved), clip_id[:60])
+    for i, og_clip in enumerate(approved, 1):
+        og_filename = og_clip["filename"]
+        log.info("--- Clip %d/%d: %s ---", i, len(approved), og_filename[:80])
 
-        dh = extract_date_hour(clip_id)
-        if not dh:
-            log.warning("Cannot extract date_hour from clip_id — skipping")
+        # Match to golden record
+        gr = match_to_golden_record(og_filename, mastering_index)
+        if not gr:
+            log.warning("No golden record match in %s — skipping", MASTERING_TAB)
             failed += 1
             continue
 
-        # Match to JSON
-        matched = None
-        if dh in local_index:
-            matched = match_clip_in_json(clip_id, local_index[dh])
-
-        if not matched:
-            drive_files = drive_index.get(dh, [])
-            for df in drive_files:
-                fid = df["id"]
-                if fid not in json_cache:
-                    try:
-                        data = download_json(drive_svc, fid)
-                        json_cache[fid] = data if isinstance(data, list) else [data]
-                    except Exception as e:
-                        log.warning("Drive download failed %s: %s", df["name"][:60], e)
-                        continue
-                matched = match_clip_in_json(clip_id, json_cache[fid])
-                if matched:
-                    break
-
-        if not matched:
-            log.warning("No JSON match found — skipping")
-            failed += 1
-            continue
-
-        ts_start = matched.get("new_start_timestamp", "")
-        ts_end = matched.get("new_end_timestamp", "")
+        ts_start = gr.get("new_start_timestamp", "")
+        ts_end = gr.get("new_end_timestamp", "")
         if not ts_start or not ts_end:
-            log.warning("Missing timestamps in matched JSON — skipping")
+            log.warning("Missing timestamps in golden record — skipping")
             failed += 1
             continue
 
-        meta = build_meta_entry(clip, matched, default_tags)
-        ndjson_line = build_ndjson_line(clip, matched, meta["title"])
+        meta = build_meta_entry(gr, default_tags)
+        ndjson_line = build_ndjson_line(gr, meta["title"])
 
-        video_id = run_pipeline_for_clip(clip, ndjson_line, meta, recordings_dir)
+        video_id = run_pipeline_for_clip(og_clip, gr, ndjson_line, meta, recordings_dir)
         if not video_id:
-            log.error("Pipeline failed for clip — will retry next run")
+            log.error("Pipeline failed — will retry next run")
             failed += 1
             continue
 
-        # Write back to sheet
+        # Write uploaded status to 0G VDB INGEST
         try:
-            write_upload_result(sheets_write_svc, clip["row_number"], video_id, headers)
+            update_og_status(sheets_write_svc, og_clip["og_row"], og_headers, video_id)
         except Exception as e:
-            log.error("Sheet writeback failed: %s", e)
+            log.error("0G status writeback failed: %s", e)
 
-        # Send Telegram notification
-        send_telegram(video_id, meta.get("title", clip_id[:50]))
+        # Append row to Video Production
+        try:
+            append_to_video_production(sheets_write_svc, gr, video_id)
+        except Exception as e:
+            log.error("Video Production append failed: %s", e)
+
+        # Telegram notification
+        send_telegram(video_id, meta.get("title", og_filename[:50]))
 
         uploaded += 1
 

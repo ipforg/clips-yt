@@ -55,6 +55,7 @@ THUMB_COLS = ["Thumb 1", "Thumb 2", "Thumb 3", "Thumb 4", "Thumb 5", "Thumb 6"]
 USE_THUMB_RE = re.compile(r"#\s*(\d+)")
 
 RECORDING_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+RECORDING_HOUR_RE = re.compile(r"H(\d{2})")
 
 log = logging.getLogger("fetch_thumbnails")
 
@@ -150,11 +151,12 @@ def read_preyt_sheet(sheets_svc) -> list[dict]:
 
         thumb_timestamps = [g(idx) for idx in thumb_idxs]
 
+        hour_m = RECORDING_HOUR_RE.search(fn)
         entries.append({
             "recording_date": rd.group(1),
+            "recording_hour": hour_m.group(1) if hour_m else "",
             "in_filename": fn,
             "use_thumb_num": thumb_num,
-            # The timestamp for the selected thumb (may be used to match a Drive file)
             "selected_timestamp": thumb_timestamps[thumb_num - 1] if thumb_num <= len(thumb_timestamps) else "",
             "all_timestamps": thumb_timestamps,
         })
@@ -210,28 +212,49 @@ def _extract_recording_date(text: str) -> str:
     return m.group(1) if m else ""
 
 
+def _extract_recording_hour(text: str) -> str:
+    m = RECORDING_HOUR_RE.search(text)
+    return m.group(1) if m else ""
+
+
 def find_preyt_row_for_clip(
     clip_id: str,
     clip_title: str,
     preyt_entries: list[dict],
 ) -> Optional[dict]:
     """
-    Match a clip (by recording date in clip_id) to a PRE-YT row.
-    If multiple rows share a date we can't reliably distinguish them here,
-    so we return the first match.
+    Match a clip to a PRE-YT row using date + hour (H##).
 
-    TODO: improve matching precision once the Drive file naming convention
-    for thumbnails is confirmed. The IN Filename field in PRE-YT may contain
-    a more specific identifier that can be matched against clip_id or clip_title.
+    PRE-YT IN Filename: "2025-07-23 H08 [SM] sitas report..."
+    0G clip_id:          "2026-06-06_H09 ~ pre-yt.ts ~ Title ~ ..."
+
+    Matches on date+hour first. Falls back to date-only when neither
+    the clip nor the PRE-YT row has an hour tag.
     """
     clip_date = _extract_recording_date(clip_id)
     if not clip_date:
         return None
 
-    for entry in preyt_entries:
-        if entry["recording_date"] == clip_date:
-            return entry
+    clip_hour = _extract_recording_hour(clip_id)
 
+    date_hour_matches = []
+    date_only_matches = []
+
+    for entry in preyt_entries:
+        if entry["recording_date"] != clip_date:
+            continue
+        entry_hour = entry.get("recording_hour", "")
+        if clip_hour and entry_hour and clip_hour == entry_hour:
+            date_hour_matches.append(entry)
+        elif not clip_hour and not entry_hour:
+            date_only_matches.append(entry)
+        elif not entry_hour:
+            date_only_matches.append(entry)
+
+    if date_hour_matches:
+        return date_hour_matches[0]
+    if date_only_matches:
+        return date_only_matches[0]
     return None
 
 

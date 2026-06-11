@@ -49,6 +49,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SLICE_SCRIPT="${SLICE_CLIPS_SLICE_SEGMENT_SH:-$SCRIPT_DIR/slice_segment.sh}"
 FADE_SCRIPT="${SLICE_CLIPS_FADE_CLIP_SH:-$SCRIPT_DIR/fade_clip.sh}"
 XFADE_SCRIPT="${SLICE_CLIPS_CROSSFADE_SH:-$SCRIPT_DIR/crossfade_clips.sh}"
+TRIM_SCRIPT="${SLICE_CLIPS_TRIM_SILENCE_SH:-$SCRIPT_DIR/trim_silence.sh}"
 
 # Base defaults (lowest precedence)
 FPS_DEFAULT="25"
@@ -66,6 +67,7 @@ CLIP_END_BUFFER_SEC_DEFAULT="0"
 HOOK_TO_MAIN_TRANSITION_DEFAULT="crossfade"  # crossfade|dip
 HOOK_TO_MAIN_DIP_OUT_SEC_DEFAULT="0.25"
 HOOK_TO_MAIN_DIP_IN_SEC_DEFAULT="0.25"
+HOOK_TO_MAIN_DIP_COLOR_DEFAULT="black"
 
 # Runtime values (resolved by precedence chain)
 FPS=""
@@ -83,6 +85,7 @@ CLIP_END_BUFFER_SEC=""
 HOOK_TO_MAIN_TRANSITION=""
 HOOK_TO_MAIN_DIP_OUT_SEC=""
 HOOK_TO_MAIN_DIP_IN_SEC=""
+HOOK_TO_MAIN_DIP_COLOR=""
 
 HOOK_START=""
 HOOK_END=""
@@ -108,6 +111,7 @@ CLIP_END_BUF_SET=false
 HOOK_TO_MAIN_TRANSITION_SET=false
 HOOK_TO_MAIN_DIP_OUT_SET=false
 HOOK_TO_MAIN_DIP_IN_SET=false
+HOOK_TO_MAIN_DIP_COLOR_SET=false
 
 # ============================================================
 # Logging / utils
@@ -194,6 +198,9 @@ resolve_config() {
   if [[ "$HOOK_TO_MAIN_DIP_IN_SET" != "true" ]]; then
     HOOK_TO_MAIN_DIP_IN_SEC="${SLICE_CLIPS_HOOK_TO_MAIN_DIP_IN_SEC:-$HOOK_TO_MAIN_DIP_IN_SEC_DEFAULT}"
   fi
+  if [[ "$HOOK_TO_MAIN_DIP_COLOR_SET" != "true" ]]; then
+    HOOK_TO_MAIN_DIP_COLOR="${SLICE_CLIPS_HOOK_TO_MAIN_DIP_COLOR:-$HOOK_TO_MAIN_DIP_COLOR_DEFAULT}"
+  fi
 }
 
 # ============================================================
@@ -244,6 +251,7 @@ Env (defaults if CLI not provided):
   SLICE_CLIPS_HOOK_TO_MAIN_TRANSITION
   SLICE_CLIPS_HOOK_TO_MAIN_DIP_OUT_SEC
   SLICE_CLIPS_HOOK_TO_MAIN_DIP_IN_SEC
+  SLICE_CLIPS_HOOK_TO_MAIN_DIP_COLOR
 
 Intro:
   SLICE_CLIPS_INTRO_CLIP
@@ -279,6 +287,7 @@ parse_args() {
       --hook-to-main-transition) shift; HOOK_TO_MAIN_TRANSITION="$1"; HOOK_TO_MAIN_TRANSITION_SET=true; shift ;;
       --hook-to-main-dip-out-sec) shift; HOOK_TO_MAIN_DIP_OUT_SEC="$1"; HOOK_TO_MAIN_DIP_OUT_SET=true; shift ;;
       --hook-to-main-dip-in-sec) shift; HOOK_TO_MAIN_DIP_IN_SEC="$1"; HOOK_TO_MAIN_DIP_IN_SET=true; shift ;;
+      --hook-to-main-dip-color) shift; HOOK_TO_MAIN_DIP_COLOR="$1"; HOOK_TO_MAIN_DIP_COLOR_SET=true; shift ;;
 
       -h|--help) usage; exit 0 ;;
       *) usage; die "Unknown arg: $1" ;;
@@ -353,18 +362,44 @@ slice_with_buffers() {
     --start "$start" --end "$end" \
     --start-buffer "$sb" --end-buffer "$eb" \
     --output "$out" \
+    --copy \
     $([[ "$DRY_RUN" == "true" ]] && echo "--dry-run") || return 1
 }
 
 fade_in_clip() {
+  local color_args="" norm_args=""
+  [[ -n "${4:-}" ]] && color_args="--color $4"
+  [[ "${5:-}" == "normalize" ]] && norm_args="--normalize"
   "$FADE_SCRIPT" --input "$1" --output "$2" --mode in \
-    --duration "$3" --fps "$FPS" \
+    --duration "$3" --fps "$FPS" $color_args $norm_args \
     $([[ "$DRY_RUN" == "true" ]] && echo "--dry-run") || return 1
 }
 
 fade_out_clip() {
+  local color_args="" norm_args=""
+  [[ -n "${4:-}" ]] && color_args="--color $4"
+  [[ "${5:-}" == "normalize" ]] && norm_args="--normalize"
   "$FADE_SCRIPT" --input "$1" --output "$2" --mode out \
-    --duration "$3" --fps "$FPS" \
+    --duration "$3" --fps "$FPS" $color_args $norm_args \
+    $([[ "$DRY_RUN" == "true" ]] && echo "--dry-run") || return 1
+}
+
+trim_segment() {
+  local clip="$1"
+  [[ "$DRY_RUN" == "true" ]] && return 0
+  [[ -x "$TRIM_SCRIPT" ]] || { log "WARN: trim_silence.sh not found — skipping trim"; return 0; }
+  "$TRIM_SCRIPT" "$clip" || log "WARN: trim_silence failed for $clip (continuing)"
+}
+
+fade_inout_clip() {
+  local input="$1" output="$2"
+  local in_dur="$3" in_color="$4" out_dur="$5" out_color="$6"
+  local norm_args=""
+  [[ "${7:-}" == "normalize" ]] && norm_args="--normalize"
+  "$FADE_SCRIPT" --input "$input" --output "$output" --mode inout \
+    --in-duration "$in_dur" --in-color "$in_color" \
+    --out-duration "$out_dur" --out-color "$out_color" \
+    --fps "$FPS" $norm_args \
     $([[ "$DRY_RUN" == "true" ]] && echo "--dry-run") || return 1
 }
 
@@ -378,8 +413,7 @@ hard_concat_two() {
 
   "$FFMPEG_BIN" -y -hide_banner -nostdin \
     -f concat -safe 0 -i "$list" \
-    -c:v libx264 -pix_fmt yuv420p \
-    -c:a aac -b:a 192k -ar 48000 \
+    -c copy \
     "$out" || return 1
 }
 
@@ -404,8 +438,10 @@ normalize_intro() {
     -filter_complex \
       "[0:v]setpts=PTS-STARTPTS,fps=${FPS}[v];[1:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a]" \
     -map "[v]" -map "[a]" -shortest \
-    -c:v libx264 -pix_fmt yuv420p \
-    -c:a aac -b:a 192k -ar 48000 \
+    -c:v libx264 -crf 18 -preset slow -pix_fmt yuv420p \
+    -colorspace bt709 -color_trc bt709 -color_primaries bt709 \
+    -c:a aac -b:a 384k -ar 48000 \
+    -movflags +faststart \
     "$out" || return 1
 }
 
@@ -419,7 +455,11 @@ render_main_only() {
   main_faded="$(tmp_mp4 main_faded)"
 
   slice_with_buffers "$CLIP_START" "$CLIP_END" "$CLIP_START_BUFFER_SEC" "$CLIP_END_BUFFER_SEC" "$main_raw" || die "Main slice failed"
-  fade_out_clip "$main_raw" "$main_faded" "$MAIN_FADE_OUT_SEC" || die "Main fade-out failed"
+  trim_segment "$main_raw"
+  fade_inout_clip "$main_raw" "$main_faded" \
+    "$HOOK_FADE_IN_SEC" "black" \
+    "$MAIN_FADE_OUT_SEC" "black" \
+    "normalize" || die "Main fade failed"
 
   [[ "$DRY_RUN" == "false" ]] && mv -f -- "$main_faded" "$OUTPUT"
 }
@@ -434,9 +474,10 @@ render_hook_and_main_only_crossfade() {
 
   slice_with_buffers "$HOOK_START" "$HOOK_END" "$HOOK_START_BUFFER_SEC" "$HOOK_END_BUFFER_SEC" "$hook_raw" || die "Hook slice failed"
   slice_with_buffers "$CLIP_START" "$CLIP_END" "$CLIP_START_BUFFER_SEC" "$CLIP_END_BUFFER_SEC" "$main_raw" || die "Main slice failed"
+  trim_segment "$main_raw"
 
-  fade_in_clip "$hook_raw" "$hook_in" "$HOOK_FADE_IN_SEC" || die "Hook fade-in failed"
-  fade_out_clip "$main_raw" "$main_faded" "$MAIN_FADE_OUT_SEC" || die "Main fade-out failed"
+  fade_in_clip "$hook_raw" "$hook_in" "$HOOK_FADE_IN_SEC" "" "normalize" || die "Hook fade-in failed"
+  fade_out_clip "$main_raw" "$main_faded" "$MAIN_FADE_OUT_SEC" "" "normalize" || die "Main fade-out failed"
 
   crossfade_two "$hook_in" "$main_faded" "$final_tmp" || die "Crossfade failed"
 
@@ -444,28 +485,28 @@ render_hook_and_main_only_crossfade() {
 }
 
 render_hook_and_main_only_dip() {
-  # Dip = fade-out hook end, then fade-in main start (no overlap), then concat.
-  local hook_raw hook_in hook_out main_raw main_in main_in_out final_tmp
+  local hook_raw hook_faded main_raw main_faded final_tmp
   hook_raw="$(tmp_mp4 hook_raw)"
-  hook_in="$(tmp_mp4 hook_in)"
-  hook_out="$(tmp_mp4 hook_out)"
+  hook_faded="$(tmp_mp4 hook_faded)"
   main_raw="$(tmp_mp4 main_raw)"
-  main_in="$(tmp_mp4 main_in)"
-  main_in_out="$(tmp_mp4 main_in_out)"
+  main_faded="$(tmp_mp4 main_faded)"
   final_tmp="$(tmp_mp4 final)"
 
   slice_with_buffers "$HOOK_START" "$HOOK_END" "$HOOK_START_BUFFER_SEC" "$HOOK_END_BUFFER_SEC" "$hook_raw" || die "Hook slice failed"
   slice_with_buffers "$CLIP_START" "$CLIP_END" "$CLIP_START_BUFFER_SEC" "$CLIP_END_BUFFER_SEC" "$main_raw" || die "Main slice failed"
+  trim_segment "$main_raw"
 
-  # Hook: fade up at start, then fade down at end (dip-out)
-  fade_in_clip "$hook_raw" "$hook_in" "$HOOK_FADE_IN_SEC" || die "Hook fade-in failed"
-  fade_out_clip "$hook_in" "$hook_out" "$HOOK_TO_MAIN_DIP_OUT_SEC" || die "Hook dip fade-out failed"
+  fade_inout_clip "$hook_raw" "$hook_faded" \
+    "$HOOK_FADE_IN_SEC" "black" \
+    "$HOOK_TO_MAIN_DIP_OUT_SEC" "$HOOK_TO_MAIN_DIP_COLOR" \
+    "normalize" || die "Hook fade failed"
 
-  # Main: fade up at start (dip-in), then fade down at end (main fade-out)
-  fade_in_clip "$main_raw" "$main_in" "$HOOK_TO_MAIN_DIP_IN_SEC" || die "Main dip fade-in failed"
-  fade_out_clip "$main_in" "$main_in_out" "$MAIN_FADE_OUT_SEC" || die "Main fade-out failed"
+  fade_inout_clip "$main_raw" "$main_faded" \
+    "$HOOK_TO_MAIN_DIP_IN_SEC" "$HOOK_TO_MAIN_DIP_COLOR" \
+    "$MAIN_FADE_OUT_SEC" "black" \
+    "normalize" || die "Main fade failed"
 
-  hard_concat_two "$hook_out" "$main_in_out" "$final_tmp" || die "Dip concat failed"
+  hard_concat_two "$hook_faded" "$main_faded" "$final_tmp" || die "Dip concat failed"
 
   [[ "$DRY_RUN" == "false" ]] && mv -f -- "$final_tmp" "$OUTPUT"
 }
@@ -482,9 +523,10 @@ render_hook_intro_main() {
 
   slice_with_buffers "$HOOK_START" "$HOOK_END" "$HOOK_START_BUFFER_SEC" "$HOOK_END_BUFFER_SEC" "$hook_raw" || die "Hook slice failed"
   slice_with_buffers "$CLIP_START" "$CLIP_END" "$CLIP_START_BUFFER_SEC" "$CLIP_END_BUFFER_SEC" "$main_raw" || die "Main slice failed"
+  trim_segment "$main_raw"
 
-  fade_in_clip "$hook_raw" "$hook_in" "$HOOK_FADE_IN_SEC" || die "Hook fade-in failed"
-  fade_out_clip "$main_raw" "$main_faded" "$MAIN_FADE_OUT_SEC" || die "Main fade-out failed"
+  fade_in_clip "$hook_raw" "$hook_in" "$HOOK_FADE_IN_SEC" "" "normalize" || die "Hook fade-in failed"
+  fade_out_clip "$main_raw" "$main_faded" "$MAIN_FADE_OUT_SEC" "" "normalize" || die "Main fade-out failed"
 
   normalize_intro "$intro_norm" || die "Intro normalize failed"
   hard_concat_two "$hook_in" "$intro_norm" "$hook_intro" || die "Concat failed"

@@ -48,11 +48,14 @@ END_BUFFER="0"
 FPS="25"
 DRY_RUN=false
 FAST_SEEK=false
+STREAM_COPY=false
 
 PIX_FMT="yuv420p"
 VCODEC="libx264"
+VCRF="18"
+VPRESET="slow"
 ACODEC="aac"
-ABITRATE="192k"
+ABITRATE="384k"
 ARATE="48000"
 
 # ============================================================
@@ -158,6 +161,7 @@ parse_args() {
       --fps)          shift; FPS="$1"; shift ;;
 
       --fast-seek)    FAST_SEEK=true; shift ;;
+      --copy)         STREAM_COPY=true; shift ;;
       --dry-run)      DRY_RUN=true; shift ;;
 
       --ffmpeg)       shift; FFMPEG_BIN="$1"; shift ;;
@@ -241,22 +245,26 @@ main() {
     exit 0
   fi
 
-  # Filters:
-  # - reset timestamps
-  # - enforce CFR (fps=)
-  # - stabilize audio clock (aresample async)
-  local vf="setpts=PTS-STARTPTS,fps=${FPS}"
-  local af="asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
-
-  if file_has_audio "$INPUT"; then
+  if [[ "$STREAM_COPY" == "true" ]]; then
+    "$FFMPEG_BIN" -y -hide_banner -nostdin \
+      -ss "$eff_start" -to "$eff_end" \
+      -i "$INPUT" \
+      -c copy -avoid_negative_ts make_zero \
+      -f mp4 \
+      "$OUTPUT" || exit 1
+  elif file_has_audio "$INPUT"; then
+    local vf="setpts=PTS-STARTPTS,fps=${FPS}"
+    local af="asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
     if [[ "$FAST_SEEK" == "true" ]]; then
       "$FFMPEG_BIN" -y -hide_banner -nostdin \
         -ss "$eff_start" -to "$eff_end" \
         -i "$INPUT" \
         -filter_complex "[0:v]${vf}[v];[0:a]${af}[a]" \
         -map "[v]" -map "[a]" \
-        -c:v "$VCODEC" -pix_fmt "$PIX_FMT" \
+        -c:v "$VCODEC" -crf "$VCRF" -preset "$VPRESET" -pix_fmt "$PIX_FMT" \
+        -colorspace bt709 -color_trc bt709 -color_primaries bt709 \
         -c:a "$ACODEC" -b:a "$ABITRATE" -ar "$ARATE" \
+        -movflags +faststart \
         -f mp4 \
         "$OUTPUT" || exit 1
     else
@@ -265,13 +273,16 @@ main() {
         -ss "$eff_start" -to "$eff_end" \
         -filter_complex "[0:v]${vf}[v];[0:a]${af}[a]" \
         -map "[v]" -map "[a]" \
-        -c:v "$VCODEC" -pix_fmt "$PIX_FMT" \
+        -c:v "$VCODEC" -crf "$VCRF" -preset "$VPRESET" -pix_fmt "$PIX_FMT" \
+        -colorspace bt709 -color_trc bt709 -color_primaries bt709 \
         -c:a "$ACODEC" -b:a "$ABITRATE" -ar "$ARATE" \
+        -movflags +faststart \
         -f mp4 \
         "$OUTPUT" || exit 1
     fi
   else
-    # No audio -> generate silent track for consistent downstream behavior
+    local vf="setpts=PTS-STARTPTS,fps=${FPS}"
+    local af="asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
     if [[ "$FAST_SEEK" == "true" ]]; then
       "$FFMPEG_BIN" -y -hide_banner -nostdin \
         -ss "$eff_start" -to "$eff_end" \
@@ -279,8 +290,10 @@ main() {
         -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=${ARATE}" \
         -filter_complex "[0:v]${vf}[v];[1:a]${af}[a]" \
         -map "[v]" -map "[a]" \
-        -c:v "$VCODEC" -pix_fmt "$PIX_FMT" \
+        -c:v "$VCODEC" -crf "$VCRF" -preset "$VPRESET" -pix_fmt "$PIX_FMT" \
+        -colorspace bt709 -color_trc bt709 -color_primaries bt709 \
         -c:a "$ACODEC" -b:a "$ABITRATE" -ar "$ARATE" \
+        -movflags +faststart \
         -f mp4 \
         "$OUTPUT" || exit 1
     else
@@ -290,8 +303,10 @@ main() {
         -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=${ARATE}" \
         -filter_complex "[0:v]${vf}[v];[1:a]${af}[a]" \
         -map "[v]" -map "[a]" \
-        -c:v "$VCODEC" -pix_fmt "$PIX_FMT" \
+        -c:v "$VCODEC" -crf "$VCRF" -preset "$VPRESET" -pix_fmt "$PIX_FMT" \
+        -colorspace bt709 -color_trc bt709 -color_primaries bt709 \
         -c:a "$ACODEC" -b:a "$ABITRATE" -ar "$ARATE" \
+        -movflags +faststart \
         -f mp4 \
         "$OUTPUT" || exit 1
     fi

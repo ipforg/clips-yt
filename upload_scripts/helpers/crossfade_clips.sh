@@ -48,8 +48,10 @@ DRY_RUN=false
 
 PIX_FMT="yuv420p"
 VCODEC="libx264"
+VCRF="18"
+VPRESET="slow"
 ACODEC="aac"
-ABITRATE="192k"
+ABITRATE="384k"
 ARATE="48000"
 
 # ----------------------------
@@ -272,8 +274,10 @@ build_ffmpeg_args() {
 
   printf '%s\n' -filter_complex "$fc"
   printf '%s\n' -map "[v]" -map "[a]"
-  printf '%s\n' -c:v "$VCODEC" -pix_fmt "$PIX_FMT"
+  printf '%s\n' -c:v "$VCODEC" -crf "$VCRF" -preset "$VPRESET" -pix_fmt "$PIX_FMT"
+  printf '%s\n' -colorspace bt709 -color_trc bt709 -color_primaries bt709
   printf '%s\n' -c:a "$ACODEC" -b:a "$ABITRATE" -ar "$ARATE"
+  printf '%s\n' -movflags +faststart
   printf '%s\n' -f mp4 "$OUTPUT"
 }
 

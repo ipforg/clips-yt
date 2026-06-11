@@ -1,9 +1,9 @@
 # YouTube Upload Pipeline — Progress
 
 ## Current Status
-**Stage: #0-I + #0-J built, both need UI config — next: #01-E schedule trigger + Mac cron wrapper**
+**Stage: Quality comparison test — 6 encoding variants uploaded (QT1-QT6). Awaiting Rohan's visual comparison to determine which encoding settings produce the sharpest output on YouTube.**
 
-Core upload pipeline is built and dry-run proven. Two n8n flows (#0-I, #0-J) + Mac cron wrapper needed for full automation. Architecture reviewed and simplified (see section 10).
+**ARCHITECTURE CORRECTION (2026-06-10):** Pipeline entry point changed from Video Production to `0G VDB INGEST` tab. Video Production is the OUTPUT (written after upload), not the input. Golden record metadata comes from `#0-E Polish_AEO_Meta` sheet, not from Drive JSON downloads. See session 7 log for details.
 
 ### Build order:
 1. **DONE** — Build #0-I (Poller: triage + thumbnail watcher) — needs UI config
@@ -74,7 +74,7 @@ Telegram: "✅ Uploaded — [YouTube link]" + swap thumbnail option
 
 **Trigger:** Flow A polls every 15 min for blank `yt_triage_status` rows. Flow C polls every 15 min for completed thumbnails.
 
-**Mac side:** Cron job polls sheet for `yt_triage_status = approved`, runs pipeline, writes `uploaded` + YouTube URL back to sheet.
+**Mac side:** Cron job polls `0G VDB INGEST` for `yt_triage_status = approved`, reads #0-E for metadata, runs pipeline, writes `uploaded` to 0G + appends row to Video Production.
 
 ---
 
@@ -376,17 +376,59 @@ Clips that go to YouTube will move to a "Published" folder after upload — natu
 | #0-I | **Built + configured** | Poller (triage + thumbnail watcher) |
 | #0-J | **Built + configured** | Telegram Handler (all callbacks) |
 
-#### Build checklist
+#### Completed build items
 
 - [x] `yt_triage_status` + `yt_triage_reason` columns added to Video Production sheet (BK, BL)
 - [x] 4,603 legacy rows set to NA
 - [x] Bridge script `read_sheet()` filters out backup/rejected
 - [x] `hook_text` added to `build_meta_entry()`
-- [x] **#0-I** — `[CLAUDE-TESTING] #0-I Poller` — triage + thumbnail watcher (flow ID: `jrdKhsUnJrIztJys`) — **BUILT + UI CONFIG DONE** (Sheets nodes replaced, credentials set)
-- [x] **#0-J** — `[CLAUDE-TESTING] #0-J Telegram Handler` — all Telegram callbacks (flow ID: `XWFG3PS1lnBHc5tN`) — **BUILT + UI CONFIG DONE** (Sheets nodes replaced, credentials set, TG confirms wired)
-- [x] **#01-E schedule trigger** — enabled existing schedule trigger, changed to every 15 min all days (`0 */15 * * * *`), published
-- [x] **Mac cron wrapper** — `cron_upload_approved.py` + `.sh` wrapper + launchd plist — **BUILT** (needs .env config + manual test before installing)
-- [ ] **End-to-end test** — one real clip through the full pipeline on the recording Mac
+- [x] **#0-I** — BUILT + UI CONFIG DONE (Sheets nodes replaced, credentials set)
+- [x] **#0-J** — BUILT + UI CONFIG DONE (Sheets nodes replaced, credentials set, TG confirms wired)
+- [x] **#01-E schedule trigger** — every 15 min all days, published
+- [x] **Mac cron wrapper** — `cron_upload_approved.py` reads from 0G VDB INGEST + #0-E
+- [x] End-to-end test — 10 test uploads total
+- [x] Video quality — CRF 18 + preset slow confirmed correct (QT1-QT6 all identical at 1080p, softness was YouTube defaulting to 360p)
+- [x] Color metadata — bt709 preserved through all re-encode steps
+- [x] White dip transition — hook→white→main (0.5s each side)
+- [x] Tag limit — custom tags capped at 55 chars
+- [x] Hook minimum 10s — extends forward through transcript lines
+- [x] Main segment trimming — trims BEFORE fade/concat
+- [x] Audio compression + loudness normalization (EBU R128, -14 LUFS)
+- [x] Buffer reduction — 5s → 1s
+- [x] CRF 18 + preset slow on all encode scripts
+- [x] Thumbnail upload — confirmed working via YouTube API (test on QT1)
+
+---
+
+#### PUNCH LIST — remaining work (priority order)
+
+Work through top to bottom. Skip blocked items, keep going, prompt Rohan at the end.
+
+**Claude can do now:**
+
+| # | Task | Status | Detail |
+|---|------|--------|--------|
+| P1 | Fix `fetch_thumbnails.py` clip matching | DONE | Added H## hour extraction to join key. Matches date+hour first, falls back to date-only. Tested with multi-meeting scenarios. |
+| P2 | Bulk-set existing 0G rows to NA | DONE | 692 blank rows set to NA. 4604 were already NA. 1 is "uploaded" (test). |
+| P3 | Delete `gen_yt_token.py` | DONE | Deleted session 12 |
+| P4 | Telegram 401 — bot token invalid | NEEDS ROHAN | Token returns HTTP 401. Go to @BotFather → /mybots → regenerate token → save to `~/.config/ipf-scripts/telegram-bot-token.txt` |
+
+**Blocked — needs Rohan:**
+
+| # | Task | Blocker | Detail |
+|---|------|---------|--------|
+| P5 | Add `yt_triage_status` + `yt_triage_reason` columns to 0G VDB INGEST | Manual sheet edit | Two new columns, same pattern as Video Production |
+| P6 | Update #0-I — read from 0G + pass #0-E `seo_meta_title` to PRE-YT | n8n UI edit | Change data source, write better title when setting Create Thumbs = Y |
+| P7 | Update #0-J — write status back to 0G | n8n UI edit | Write-back target change |
+| P8 | Delete 16 test videos from YouTube | Manual | 10 pipeline tests + 6 QT quality tests |
+
+**Later (after v1 works):**
+
+| # | Task | Detail |
+|---|------|--------|
+| P9 | Pipeline documentation | Developer docs for the full pipeline |
+| P10 | Stuck clip alerter | Schedule flow, checks clips stuck >2 hours |
+| P11 | Weekly digest | Telegram summary of upload activity |
 
 #### Monitoring (build after v1 works)
 
@@ -465,6 +507,22 @@ Clips that go to YouTube will move to a "Published" folder after upload — natu
 - **Built Mac cron wrapper** — `cron_upload_approved.py` polls sheet for `yt_triage_status = approved`, runs existing pipeline (slice → trim → fetch thumb → upload), writes `uploaded` + video ID back to sheet, sends Telegram notification. Shell wrapper with lock file prevents concurrent runs. launchd plist created (not installed).
 - **Laptop strategy documented** — v1: `caffeinate -t 14400` after satsang. v2 (future): slice upfront so laptop can close immediately.
 - **Remaining:** #01-E schedule trigger (manual UI task), end-to-end test with real clip.
+
+### Session 7 (2026-06-10, afternoon)
+- **ARCHITECTURE CORRECTION: Pipeline entry point was wrong.** The cron wrapper and #0-I were reading from `Video Production` tab, but new clips don't exist there — Video Production is the OUTPUT of our pipeline (written after upload), not the input.
+- **Correct data flow discovered:** `0G VDB INGEST` tab (same workbook as Video Production) is where #0-G logs newly ingested clips. `#0-E Polish_AEO_Meta` tab (in the PRE-YT workbook) has the full golden record with all metadata including timestamps, quotes, corrected_text. Our pipeline reads from both; no Drive JSON downloads needed.
+- **Join key:** `0G VDB INGEST.filename` is `2026-06-06_H09 ~ pre-yt.ts ~ Title ~ NO_YT_ID ~ 4.5 ~ 3m24s`. `#0-E.file_name` is `2026-06-06_H09 ~ pre-yt.ts ~ Title ~ NO_YT_ID`. The 0E file_name is a prefix of the 0G filename (minus rating + duration).
+- **`cron_upload_approved.py` fully rewritten:**
+  - Reads `0G VDB INGEST` for `yt_triage_status = approved`
+  - Reads `#0-E Polish_AEO_Meta` for golden record metadata (timestamps, title, quotes, etc.)
+  - Matches 0G → 0E on filename prefix
+  - Runs pipeline: slice → trim → fetch thumb → upload
+  - Writes `uploaded` back to `0G VDB INGEST`
+  - Appends new row to `Video Production` (64 columns, #0-E fields mapped, computed fields left blank)
+  - Sends Telegram notification
+  - All Drive JSON download/matching logic removed (replaced by sheet reads)
+- **Config files created:** `.env` with `IPF_RECORDINGS_SOURCE_DIR`, Telegram bot token at `~/.config/ipf-scripts/telegram-bot-token.txt`
+- **Remaining before test:** Add `yt_triage_status` column to `0G VDB INGEST`, bulk-set existing rows to NA, update #0-I and #0-J to match new data source
 
 ### Drive folders reference:
 | Folder | ID | Contents |
@@ -801,3 +859,61 @@ Swap thumbnail?
 - **Batching:** Summary list first showing all clips in the batch, then drill into each one for full review.
 - **Hook line in meta JSON:** Hook text is NOT currently written to `_meta.json` — only hook timestamps go to `.ndjson`. Need to add hook text to `build_meta_entry()` in `generate_launch_ndjson.py`. Small change — one extra field.
 - **AI vision reviewer:** Lives in n8n as an HTTP Request node calling Claude API. Highlights AI pick in the Telegram message — all 3 thumbnails still shown for human override.
+
+### Session 8 (2026-06-10, afternoon–evening)
+- **End-to-end pipeline test completed** — 6 test uploads total. Pipeline flow: 0G (approved) → #0-E golden record → find source video by birthtime → slice → trim → thumbnail → upload → writeback to 0G + Video Production.
+- **Video quality fixed** — Root cause: multiple re-encodes (slice → fade → concat → YouTube = 4+ generations of lossy encoding) at default CRF 23. Fix: added `--copy` stream copy mode to slice_segment.sh for initial extraction (zero quality loss), CRF 18 + preset slow on all remaining re-encode steps. Output bitrate now ~1979 kbps vs source ~911 kbps — quality preserved through pipeline.
+- **White dip-to-white transition** — Added `--color` flag to fade_clip.sh, wired through slice_clip_render.sh's dip flow. SLICE_ENV in cron_upload_approved.py configured: transition=dip, dip_out=0.5s, dip_in=0.5s, color=white. Hook fades out to white, main fades in from white — smooth 1s total transition.
+- **Hook end buffer** — Added 0.5s HOOK_END_BUFFER_SEC to avoid clipping the end of words at hook boundary.
+- **Hook minimum 10s** — MIN_HOOK_SECS constant added, find_hook_timestamps extends forward through transcript lines if hook phrase is too short.
+- **Tag limit fix** — YouTube rejects uploads when tags exceed 500 chars (includes description hashtags ~53 chars). Removed default tags from build_meta_entry (upload_video.py adds them), added MAX_CUSTOM_TAG_CHARS=55 trimmer. Also sanitize `&` → `and` in tags.
+- **Source video matching** — find_source_video uses `st_birthtime` hour to match OBS recordings (which don't have H## in filenames) to 0G rows that do.
+- **UTF-8 fix** — Added `encoding="utf-8", errors="replace"` to subprocess.run calls for slicer and trimmer (ffmpeg binary output caused UnicodeDecodeError with `text=True`).
+- **YouTube OAuth** — Reused client_secret from ipf-video-pipeline, generated token via gen_yt_token.py browser flow. Created gen_yt_token.py (one-time use, should be deleted).
+- **Feedback saved to memory:** Never delete YouTube videos programmatically — Rohan handles all deletions manually.
+- **Remaining:** Telegram 401 (bot token issue), Rohan to manually delete 6 test videos, remove gen_yt_token.py.
+
+### Session 9 (2026-06-11)
+- **Color metadata fix** — Source videos tag themselves as bt709 color space, but FFmpeg re-encodes were dropping the `color_space` tag (showed as "unknown"). Added `-colorspace bt709 -color_trc bt709 -color_primaries bt709` to ALL ffmpeg re-encode commands across 4 scripts: fade_clip.sh, slice_segment.sh, crossfade_clips.sh, slice_clip_render.sh (normalize_intro). This was causing the "washed out" look compared to originals.
+- **Main segment trimming** — Added `trim_segment()` function to slice_clip_render.sh that calls trim_silence.sh on the main segment BEFORE fading/concat. Previously, trim only ran on the final combined file and couldn't remove mid-file lead-in content.
+- **Audio compression** — Added light dynamic range compression (acompressor: threshold=-20dB, ratio=3:1, attack=5ms, release=50ms, makeup=2dB) to fade_clip.sh. Only applied on final fade pass per segment via `--normalize` flag to avoid double-compression.
+- **Loudness normalization** — Added EBU R128 loudnorm (I=-14 LUFS, TP=-1.5, LRA=11) to fade_clip.sh. YouTube's recommended target. Ensures consistent volume across all clips.
+- **Buffer reduction** — Reduced CLIP_START_BUFFER_SEC and CLIP_END_BUFFER_SEC from 5 to 1 in SLICE_ENV. The 5s buffer was pulling in seeker questions and rambling before the clip's intended start. 1s provides breathing room without pulling in the previous sentence.
+- **CRF 18 + preset slow added to crossfade_clips.sh** — was the last script missing quality encoding settings.
+- **Test uploads this session:** uvphP6fDHsM (color fix), R3fmi0NOB28 (trim test), Z7NDDWwIVsE (compression+loudnorm), rKwB_kF5EEo (reduced buffers). Total test videos now: CwrdXngV9yA, yjXENX6xtOU, v5WeS3sPRk4, CQ_mI0wyRmQ, 4mLeq5DLLF8, VjOFc2vZ8ls, uvphP6fDHsM, R3fmi0NOB28, Z7NDDWwIVsE, rKwB_kF5EEo (10 total, all unlisted, Rohan to delete manually).
+- **Remaining:** Telegram 401 (bot token), cleanup gen_yt_token.py, pipeline documentation for developers.
+
+### Session 10 (2026-06-11)
+- **Pipeline audit** — Full audit of encoding chain revealed 4 re-encodes per segment in the dip flow (2 per fade pass) + YouTube's re-encode = 5 total generations. Professional standard is 3 (source + one export + YouTube).
+- **Single-pass encoding** — Added `--mode inout` to fade_clip.sh that applies fade-in + fade-out in a single FFmpeg encode pass. Updated render_hook_and_main_only_dip() and render_main_only() to use it. Cuts re-encodes from 4 to 2 per video. Each segment now goes through exactly 1 re-encode on our side.
+- **Hook offset guard** — Added MIN_HOOK_OFFSET_SECS = 25 to cron_upload_approved.py. Hooks must start at least 25 seconds into the clip to work as teasers. Hooks from the first 25 seconds just replay the beginning and look like an error. When skipped, video renders without a hook (fade-in/out only).
+- **`-movflags +faststart`** — Added to all FFmpeg re-encode commands across fade_clip.sh, slice_segment.sh, crossfade_clips.sh, normalize_intro(). Moves the moov atom to the start of the MP4 file, speeding up YouTube's initial processing.
+- **Audio bitrate 192k → 384k** — Updated default in fade_clip.sh, crossfade_clips.sh, slice_segment.sh, normalize_intro(). 384 kbps stereo AAC at 48 kHz matches YouTube's recommended upload spec.
+- **CRF 18 confirmed correct** — Research confirmed that for a ~900 kbps source, lower CRF only inflates file size without recovering detail. The quality loss was from generation count, not insufficient bitrate.
+- **render_main_only() now has fade-in** — Previously only did fade-out (hard start). Now uses fade_inout_clip with fade-in from black + fade-out to black for consistent experience.
+- **PIPELINE.md rewritten** — Full developer-facing documentation with encoding philosophy, best practices reference, complete encoding chain diagram, and audio processing details. Located at `upload_scripts/PIPELINE.md`.
+- **Remaining:** Test upload to verify quality improvement. Telegram 401 (bot token). Rohan to manually delete test videos. Remove gen_yt_token.py.
+
+### Session 11 (2026-06-11, continued)
+- **Video still soft after single-pass fix** — despite reducing re-encode generations from 5 to 3, YouTube output still appears softer than the old clipper's direct uploads. Root cause investigation ongoing.
+- **Key clue from Rohan:** The old clipper (pre-pipeline) produced crisp videos. The new pipeline introduced softness somewhere. Old clipper uploaded straight after meetings without going through the n8n pipeline processing.
+- **6-variant quality comparison test uploaded** — isolated each encoding variable to find the softness source:
+
+| Test | YouTube ID | What it isolates | Bitrate |
+|------|-----------|-----------------|---------|
+| QT1 Stream Copy (baseline) | `81di6pFq6Z0` | Zero re-encoding — raw OBS bitstream | ~911 kbps |
+| QT2 Minimal Re-encode | `i_FUh-yo4kU` | Just libx264 CRF 18, no filters | ~1919 kbps |
+| QT3 Re-encode + fps=25 | `LKl01IDV258` | Tests if fps=25 filter causes softness | ~1919 kbps |
+| QT4 CRF 12 High Bitrate | `EcunVefQQjg` | Tests if more data helps YouTube | ~4475 kbps |
+| QT5 Tune Film + Weak Deblock | `wZDHiEr6GqQ` | -tune film + deblock=-1,-1 preserves edges | ~2055 kbps |
+| QT6 Full Pipeline | `D-4S_vctr9k` | Our actual pipeline: fades + compressor + loudnorm + fps | ~2181 kbps |
+
+- **How to read results:**
+  - QT1 vs QT2 = is re-encoding itself the problem, or is the source already soft?
+  - QT2 vs QT3 = does fps=25 filter add softness?
+  - QT2 vs QT4 = does higher bitrate help YouTube preserve detail?
+  - QT2 vs QT5 = does -tune film with weaker deblocking preserve detail?
+  - QT5 vs QT6 = do fades/audio processing add further softness?
+- **Awaiting:** Rohan comparing videos on YouTube after 1080p processing completes.
+- **Total test videos now:** 16 (10 from previous sessions + 6 quality variants). All unlisted, Rohan to delete manually.
+- **Remaining:** Determine sharpness winner → update pipeline encoding settings. Telegram 401 (bot token). Cleanup gen_yt_token.py.
