@@ -417,10 +417,10 @@ Work through top to bottom. Skip blocked items, keep going, prompt Rohan at the 
 
 | # | Task | Blocker | Detail |
 |---|------|---------|--------|
-| P5 | Add `yt_triage_status` + `yt_triage_reason` columns to 0G VDB INGEST | Manual sheet edit | Two new columns, same pattern as Video Production |
-| P6 | Update #0-I — read from 0G + pass #0-E `seo_meta_title` to PRE-YT | n8n UI edit | Change data source, write better title when setting Create Thumbs = Y |
-| P7 | Update #0-J — write status back to 0G | n8n UI edit | Write-back target change |
-| P8 | Delete 16 test videos from YouTube | Manual | 10 pipeline tests + 6 QT quality tests |
+| P5 | Add `yt_triage_status` + `yt_triage_reason` columns to 0G VDB INGEST | DONE | Columns exist (U, V). 692 blank rows set to NA. |
+| P6 | Update #0-I — Sheets nodes to 0G | ALMOST DONE | All Sheets nodes already point to 0G VDB INGEST. ONE BUG: "Read 0E Golden Record" points to 0G instead of `#0-E Polish_AEO_Meta` (workbook `1g_grBz44E6f8j32VKEa-tIcs7lcUWKjnkdfl5__5Zho`). MCP partial update broken — Rohan fix in UI. |
+| P7 | Update #0-J — write status back to 0G | DONE | All 5 write nodes already point to 0G VDB INGEST. Sheets Create Thumbs correctly points to PRE-YT. |
+| P8 | Delete 16 test videos from YouTube | NEEDS ROHAN | 10 pipeline tests + 6 QT quality tests |
 
 **Later (after v1 works):**
 
